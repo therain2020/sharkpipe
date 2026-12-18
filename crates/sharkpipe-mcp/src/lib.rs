@@ -1,0 +1,248 @@
+//! sharkpipe-mcp — stdio JSON-RPC 2.0 MCP server exposing exactly 4 tools
+//! (`eval`, `inspect`, `tx`, `export`) behind a hard schema token budget.
+
+use serde_json::{json, Map, Value};
+use sharkpipe_lang::Session;
+use std::io::{self, BufRead, Write};
+
+/// Hard budget for the serialized `tools/list` payload (chars of JSON).
+/// Roughly <= 800 o200k tokens.
+pub const TOOL_SCHEMA_MAX_CHARS: usize = 2800;
+
+/// The 4 tool definitions. Serialized size is bounded by [`TOOL_SCHEMA_MAX_CHARS`].
+pub fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "eval",
+            "description": "Run a sharkpipe pipe script. Syntax: cmd() | cmd | ...; commands: open(path), summary(), protocols(), conversations(limit), filter(\"dfilter\"), select(fields..., limit), limit(n), show(frame), follow(stream, mode), findings(severity), annotate(frame, note), export(format, path). Example: open(\"a.pcapng\") | filter(\"tcp\") | select(frame, ip.src, tcp.port) | limit(20). Call inspect(\"dsl\") for docs. Returns concise text; failures start with \"error:\".",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "script": {"type": "string", "description": "pipe script"},
+                    "strict": {"type": "boolean", "description": "fail on invariant violations"}
+                },
+                "required": ["script"]
+            }
+        },
+        {
+            "name": "inspect",
+            "description": "Progressive docs. Topics: dsl, filter-syntax, gbnf, protocols, fields:<proto>, protocol:<proto>, output-schema, limits. No topic lists them. Example: inspect(\"fields:tcp\").",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "topic": {"type": "string", "description": "topic name"}
+                }
+            }
+        },
+        {
+            "name": "tx",
+            "description": "Session snapshot ops: checkpoint saves a named snapshot, rollback restores it, undo reverts the last op, reset clears capture and selection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["checkpoint", "rollback", "undo", "reset"]},
+                    "name": {"type": "string", "description": "checkpoint name"}
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "export",
+            "description": "Export current selection: pcapng slice, stream text, json, csv, findings. path is the output file; stream selects the stream index for format stream.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "format": {"type": "string", "enum": ["pcapng", "stream", "json", "csv", "findings"]},
+                    "path": {"type": "string", "description": "output file"},
+                    "stream": {"type": "integer", "description": "stream index"}
+                },
+                "required": ["format"]
+            }
+        }
+    ])
+}
+
+/// Serialized character count of [`tool_definitions`] (the `tools/list` payload size).
+pub fn tool_schema_chars() -> usize {
+    serde_json::to_string(&tool_definitions())
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX)
+}
+
+fn ok_result(id: Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+fn err_result(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+fn tool_ok(text: &str) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": false})
+}
+
+fn tool_error(text: &str) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": true})
+}
+
+/// Handle a single JSON-RPC 2.0 message. Returns `None` for notifications
+/// (no `id`, or methods under `notifications/`) which must not be answered.
+pub fn handle_request(session: &mut Session, req: Value) -> Option<Value> {
+    let Some(obj) = req.as_object() else {
+        return Some(err_result(Value::Null, -32600, "Invalid Request"));
+    };
+    let id = obj.get("id").cloned();
+    let method = match obj.get("method").and_then(|m| m.as_str()) {
+        Some(m) => m.to_string(),
+        None => {
+            return id.map(|_| err_result(Value::Null, -32600, "Invalid Request"));
+        }
+    };
+    // Notifications: no id, or notifications/* prefix.
+    if id.is_none() || method.starts_with("notifications/") {
+        return None;
+    }
+    let id = id.unwrap_or(Value::Null);
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
+    let result = match method.as_str() {
+        "initialize" => {
+            let protocol_version = params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("2024-11-05");
+            json!({
+                "protocolVersion": protocol_version,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "sharkpipe", "version": env!("CARGO_PKG_VERSION")}
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": tool_definitions()}),
+        "tools/call" => match handle_tool_call(session, &params) {
+            Ok(res) => res,
+            Err((code, msg)) => return Some(err_result(id, code, &msg)),
+        },
+        _ => return Some(err_result(id, -32601, "Method not found")),
+    };
+    Some(ok_result(id, result))
+}
+
+fn opt_string(args: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("error: argument '{}' must be a string", key)),
+    }
+}
+
+fn handle_tool_call(
+    session: &mut Session,
+    params: &Value,
+) -> Result<Value, (i64, String)> {
+    let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+        return Err((-32602, "Invalid params: missing tool name".to_string()));
+    };
+    let empty = Map::new();
+    let args: &Map<String, Value> = match params.get("arguments") {
+        None | Some(Value::Null) => &empty,
+        Some(Value::Object(m)) => m,
+        Some(_) => return Ok(tool_error("error: arguments must be an object")),
+    };
+    match name {
+        "eval" => {
+            let script = match args.get("script").and_then(|v| v.as_str()) {
+                Some(s) => s,
+                None => return Ok(tool_error("error: argument 'script' (string) is required")),
+            };
+            let strict = match args.get("strict") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Ok(tool_error("error: argument 'strict' must be a boolean"))
+                }
+            };
+            Ok(match session.eval(script, strict) {
+                Ok(out) => tool_ok(&out.text),
+                Err(e) => tool_error(&format!("error: {}", e)),
+            })
+        }
+        "inspect" => {
+            let topic = match opt_string(args, "topic") {
+                Ok(t) => t,
+                Err(msg) => return Ok(tool_error(&msg)),
+            };
+            Ok(match session.inspect(topic.as_deref()) {
+                Ok(text) => tool_ok(&text),
+                Err(e) => tool_error(&format!("error: {}", e)),
+            })
+        }
+        "tx" => {
+            let action = match args.get("action").and_then(|v| v.as_str()) {
+                Some(a) => a,
+                None => return Ok(tool_error("error: argument 'action' (string) is required")),
+            };
+            let tx_name = match opt_string(args, "name") {
+                Ok(n) => n,
+                Err(msg) => return Ok(tool_error(&msg)),
+            };
+            Ok(match session.tx(action, tx_name.as_deref()) {
+                Ok(text) => tool_ok(&text),
+                Err(e) => tool_error(&format!("error: {}", e)),
+            })
+        }
+        "export" => {
+            let format = match args.get("format").and_then(|v| v.as_str()) {
+                Some(f) => f,
+                None => return Ok(tool_error("error: argument 'format' (string) is required")),
+            };
+            let path = match opt_string(args, "path") {
+                Ok(p) => p,
+                Err(msg) => return Ok(tool_error(&msg)),
+            };
+            let stream = match args.get("stream") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n <= u32::MAX as u64 => Some(n as u32),
+                    _ => {
+                        return Ok(tool_error(
+                            "error: argument 'stream' must be a non-negative integer",
+                        ))
+                    }
+                },
+            };
+            Ok(
+                match session.export_current(format, path.as_deref(), stream) {
+                    Ok(out) => tool_ok(&out.text),
+                    Err(e) => tool_error(&format!("error: {}", e)),
+                },
+            )
+        }
+        other => Ok(tool_error(&format!("unknown tool: {}", other))),
+    }
+}
+
+/// Serve MCP over stdin/stdout using newline-delimited JSON-RPC 2.0.
+/// Loops until EOF.
+pub fn run_stdio() -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut session = Session::new();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let line = line.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<Value>(line) {
+            Ok(req) => handle_request(&mut session, req),
+            Err(_) => Some(err_result(Value::Null, -32700, "Parse error")),
+        };
+        if let Some(resp) = resp {
+            serde_json::to_writer(&mut out, &resp)?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}

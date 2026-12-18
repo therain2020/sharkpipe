@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sharkpipe-core",
+    "crates/sharkpipe-lang",
+    "crates/sharkpipe-cli",
+    "crates/sharkpipe-mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "AI-native headless packet analyzer kernel — a pure-Rust subset rewrite of Wireshark"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+thiserror = "2"
+md-5 = "0.10"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+opt-level = "s"

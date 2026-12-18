@@ -1,0 +1,59 @@
+use super::{data, Ctx, PacketBuilder};
+use crate::types::FieldValue;
+
+pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
+    let end = frame.len();
+    if off >= end || !frame[off..].starts_with(b"SSH-") {
+        data::dissect(ctx, frame, off, b);
+        return;
+    }
+    let p = &frame[off..end];
+
+    // Banner line: up to CRLF, LF, or end of payload; strip trailing CR.
+    let line_end = p
+        .iter()
+        .position(|&c| c == b'\n')
+        .map(|i| {
+            let mut e = i;
+            if e > 0 && p[e - 1] == b'\r' {
+                e -= 1;
+            }
+            e
+        })
+        .unwrap_or_else(|| {
+            let mut e = p.len();
+            if e > 0 && p[e - 1] == b'\r' {
+                e -= 1;
+            }
+            e
+        });
+    let banner = String::from_utf8_lossy(&p[..line_end]).into_owned();
+
+    b.layer("ssh", "SSH Protocol", off, end);
+
+    let rest = banner.strip_prefix("SSH-").unwrap_or(&banner);
+    let (version, software) = match rest.find('-') {
+        Some(i) => (&rest[..i], &rest[i + 1..]),
+        None => (rest, ""),
+    };
+
+    b.field(
+        "ssh.protocol",
+        "Protocol",
+        FieldValue::Str(banner.clone()),
+        banner.clone(),
+    );
+    b.field(
+        "ssh.version",
+        "Version",
+        FieldValue::Str(version.to_string()),
+        version.to_string(),
+    );
+    b.field(
+        "ssh.software",
+        "Software",
+        FieldValue::Str(software.to_string()),
+        software.to_string(),
+    );
+    b.set_info(format!("SSH Protocol: {}", banner));
+}

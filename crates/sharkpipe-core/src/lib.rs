@@ -1,0 +1,22 @@
+//! sharkpipe-core — headless packet dissection kernel for AI agents.
+
+pub mod bytes;
+pub mod capture;
+pub mod catalog;
+pub mod dissect;
+pub mod export;
+pub mod filter;
+pub mod findings;
+pub mod flow;
+pub mod invariants;
+pub mod pcap;
+pub mod summary;
+pub mod types;
+
+pub use capture::{Capture, CaptureError};
+pub use filter::{CompiledFilter, FilterError};
+pub use flow::{Endpoint, Flow, FlowKey, FlowTable, FollowMode, FollowResult};
+pub use findings::Finding;
+pub use invariants::InvariantReport;
+pub use summary::Summary;
+pub use types::{ExpertInfo, Field, FieldValue, FrameMeta, Layer, Packet, RawFrame, Severity};

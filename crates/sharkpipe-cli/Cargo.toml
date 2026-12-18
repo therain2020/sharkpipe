@@ -1,0 +1,17 @@
+[package]
+name = "sharkpipe-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "sharkpipe"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+serde_json = { workspace = true }
+sharkpipe-core = { path = "../sharkpipe-core" }
+sharkpipe-lang = { path = "../sharkpipe-lang" }
+sharkpipe-mcp = { path = "../sharkpipe-mcp" }
