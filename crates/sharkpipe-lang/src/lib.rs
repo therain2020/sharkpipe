@@ -44,6 +44,26 @@ pub enum LangError {
     Tx(String),
 }
 
+/// Combine the outputs of a multi-statement script into one [`Output`].
+/// A single statement is returned unchanged (byte-identical text/data); for
+/// several statements the texts are joined by newlines in order and `data`
+/// becomes `{"outputs": [Output, ...]}` with `command == "multi"`.
+pub fn combine_outputs(outputs: &[Output]) -> Output {
+    if outputs.len() == 1 {
+        return outputs[0].clone();
+    }
+    let text = outputs
+        .iter()
+        .map(|o| o.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Output {
+        command: "multi".to_string(),
+        text,
+        data: serde_json::json!({ "outputs": outputs }),
+    }
+}
+
 /// Evaluate a Pipe DSL script against `session` (convenience alias for `session.eval`).
 pub fn evaluate_pipe(session: &mut Session, script: &str, strict: bool) -> Result<Output, LangError> {
     session.eval(script, strict)

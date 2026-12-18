@@ -50,8 +50,39 @@ mod eval;
 mod lexer;
 mod parser;
 
+use crate::catalog;
 use crate::types::Packet;
 use thiserror::Error;
+
+/// Validate a field name for `select(...)` the same way `filter(...)` does:
+/// catalog fields plus schema-defined `extra` names are accepted; anything
+/// else yields the same error text (including "did you mean" suggestions).
+/// Unknown protocol prefixes additionally get a protocol-list hint.
+pub fn check_field_name(name: &str, extra: &[String]) -> Result<(), String> {
+    if catalog::is_known_field(name) || extra.iter().any(|e| e == name) {
+        return Ok(());
+    }
+    if let Some(suggestion) = parser::suggest_field(name, extra) {
+        return Err(format!(
+            "unknown field: {} (did you mean {}?)",
+            name, suggestion
+        ));
+    }
+    if let Some((prefix, _)) = name.split_once('.') {
+        let prefix_known = !prefix.is_empty()
+            && (catalog::is_known_protocol(prefix)
+                || extra
+                    .iter()
+                    .any(|e| !e.contains('.') && e.eq_ignore_ascii_case(prefix)));
+        if !prefix_known {
+            return Err(format!(
+                "unknown field: {} (unknown protocol '{}'; run inspect(\"protocols\") for supported protocols)",
+                name, prefix
+            ));
+        }
+    }
+    Err(format!("unknown field: {}", name))
+}
 
 #[derive(Debug, Error, Clone, PartialEq)]
 pub enum FilterError {

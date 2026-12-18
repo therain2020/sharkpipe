@@ -76,6 +76,9 @@ pub struct Session {
     partial_capture: bool,
     /// Prefilter handed by `eval` to the immediately following `open(...)`.
     pending_prefilter: Option<CompiledFilter>,
+    /// Session-level default RSA key (PEM contents or a path to a PEM file),
+    /// set by the CLI `--key` flag. `open(..., key=...)` overrides it.
+    default_key: Option<String>,
 }
 
 impl Default for Session {
@@ -305,6 +308,21 @@ fn read_json_spec(spec: &str, what: &str) -> Result<String, String> {
     }
 }
 
+/// Interpret an RSA `key` argument (or session default): inline PEM when it
+/// contains `-----BEGIN`, an empty string means no key, otherwise a path to
+/// a PEM file.
+fn load_key_spec(spec: &str) -> Result<Option<String>, String> {
+    if spec.contains("-----BEGIN") {
+        Ok(Some(spec.to_string()))
+    } else if spec.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(
+            std::fs::read_to_string(spec).map_err(|e| format!("key '{}': {}", spec, e))?,
+        ))
+    }
+}
+
 /// Collect the byte range + hex snippet for a finding's first referenced frame.
 struct Evidence {
     frame: u32,
@@ -432,9 +450,38 @@ fn open_text(cap: &Capture, path: &str) -> String {
 }
 
 fn summary_text(cap: &Capture) -> String {
+    const SUMMARY_FINDINGS_MAX: usize = 8;
+    const SUMMARY_FINDING_FRAMES_MAX: usize = 8;
     let mut lines = vec![summary_line(cap, "summary")];
     if let Some(l) = protocols_line(cap) {
         lines.push(l);
+    }
+    if !cap.findings.is_empty() {
+        lines.push("findings:".to_string());
+        for f in cap.findings.iter().take(SUMMARY_FINDINGS_MAX) {
+            let mut frames: Vec<String> = f
+                .frames
+                .iter()
+                .take(SUMMARY_FINDING_FRAMES_MAX)
+                .map(|n| n.to_string())
+                .collect();
+            if f.frames.len() > SUMMARY_FINDING_FRAMES_MAX {
+                frames.push("...".to_string());
+            }
+            lines.push(format!(
+                "  [{}] {}: {} (frames {})",
+                f.severity,
+                f.category,
+                truncate_chars(&sanitize_inline(&f.title), 60),
+                frames.join(",")
+            ));
+        }
+        if cap.findings.len() > SUMMARY_FINDINGS_MAX {
+            lines.push(format!(
+                "  ... ({} more findings)",
+                cap.findings.len() - SUMMARY_FINDINGS_MAX
+            ));
+        }
     }
     lines.join("\n")
 }
@@ -470,10 +517,20 @@ impl Session {
             last_filter_expr: None,
             partial_capture: false,
             pending_prefilter: None,
+            default_key: None,
         }
     }
 
-    pub fn eval(&mut self, script: &str, strict: bool) -> Result<Output, LangError> {
+    /// Set a session-level default RSA private key for `open(...)` (PEM
+    /// contents, or a path to a PEM file). An explicit `open(..., key=...)`
+    /// argument still wins. Persists across `tx reset`.
+    pub fn set_default_key(&mut self, key: Option<String>) {
+        self.default_key = key;
+    }
+
+    /// Evaluate a script and return every top-level statement's output in
+    /// order. Stops (returning the error) at the first failing statement.
+    pub fn eval_all(&mut self, script: &str, strict: bool) -> Result<Vec<Output>, LangError> {
         let parsed = parse_script(script)?;
         // Never carry a prefilter over from a previous (failed) script.
         self.pending_prefilter = None;
@@ -507,7 +564,7 @@ impl Session {
                 }
             }
         }
-        let mut last: Option<Output> = None;
+        let mut outputs: Vec<Output> = Vec::with_capacity(parsed.stmts.len());
         for (idx, stmt) in parsed.stmts.iter().enumerate() {
             if idx == 0 {
                 self.pending_prefilter = prefilter.take();
@@ -516,7 +573,7 @@ impl Session {
             match self.exec(stmt, strict, allow_partial_filter) {
                 Ok(out) => {
                     self.last_output = Some(out.clone());
-                    last = Some(out);
+                    outputs.push(out);
                 }
                 Err(message) => {
                     return Err(LangError::Eval {
@@ -528,7 +585,15 @@ impl Session {
             }
         }
         // parse_script guarantees at least one statement.
-        Ok(last.expect("at least one statement"))
+        Ok(outputs)
+    }
+
+    /// Evaluate a script and return the last statement's output (unchanged
+    /// single-statement behavior). Use [`Session::eval_all`] +
+    /// [`crate::combine_outputs`] to surface every statement's output.
+    pub fn eval(&mut self, script: &str, strict: bool) -> Result<Output, LangError> {
+        let mut outputs = self.eval_all(script, strict)?;
+        Ok(outputs.pop().expect("at least one statement"))
     }
 
     pub fn inspect(&self, topic: Option<&str>) -> Result<String, LangError> {
@@ -607,11 +672,21 @@ impl Session {
 
     fn compile_expr(&self, expr: &str) -> Result<CompiledFilter, String> {
         let extra = self.extra_fields();
-        if extra.is_empty() {
-            CompiledFilter::compile(expr).map_err(|e| e.to_string())
+        let compiled = if extra.is_empty() {
+            CompiledFilter::compile(expr)
         } else {
-            CompiledFilter::compile_with_extra_fields(expr, &extra).map_err(|e| e.to_string())
-        }
+            CompiledFilter::compile_with_extra_fields(expr, &extra)
+        };
+        compiled.map_err(|e| match &e {
+            // Unknown fields with an unknown protocol prefix get the same
+            // protocol-list hint that select() reports.
+            sharkpipe_core::FilterError::UnknownField { name } => {
+                sharkpipe_core::filter::check_field_name(name, &extra)
+                    .err()
+                    .unwrap_or_else(|| e.to_string())
+            }
+            _ => e.to_string(),
+        })
     }
 
     /// Capture options rebuilt from the last `open(...)` plus current schemas
@@ -765,19 +840,14 @@ impl Session {
             Some(v) => value_to_bool(v)?,
             None => false,
         };
-        // key: path to an RSA private key PEM (or inline PEM).
+        // key: path to an RSA private key PEM (or inline PEM). Falls back to
+        // the session-level default (CLI --key).
         let key = match args.named.get("key") {
-            Some(v) => {
-                let s = value_to_string(v)?;
-                if s.contains("-----BEGIN") {
-                    Some(s)
-                } else if s.trim().is_empty() {
-                    None
-                } else {
-                    Some(std::fs::read_to_string(&s).map_err(|e| format!("key '{}': {}", s, e))?)
-                }
-            }
-            None => None,
+            Some(v) => load_key_spec(&value_to_string(v)?)?,
+            None => match &self.default_key {
+                Some(spec) => load_key_spec(spec)?,
+                None => None,
+            },
         };
         let resolve = match args.named.get("resolve") {
             Some(v) => value_to_bool(v)?,
@@ -1185,6 +1255,15 @@ impl Session {
             return Err(
                 "select requires at least one field, e.g. select(frame, ip.src, info)".to_string(),
             );
+        }
+        // Reject unknown field names (same suggestion errors as filter());
+        // `frame` and `info` are pseudo-fields.
+        let extra = self.extra_fields();
+        for f in &fields {
+            if f == "frame" || f == "info" {
+                continue;
+            }
+            sharkpipe_core::filter::check_field_name(f, &extra)?;
         }
         let limit = match args.named.get("limit") {
             Some(v) => {
@@ -1762,6 +1841,21 @@ impl Session {
         path: Option<&str>,
         stream: Option<u32>,
     ) -> Result<Output, LangError> {
+        self.export_current_with(format, path, stream, None, None, None)
+    }
+
+    /// Like [`Session::export_current`] with the optional `fields`, `mode`
+    /// (ascii/hex/raw for stream exports) and `limit` options supported by the
+    /// DSL `export(...)` command.
+    pub fn export_current_with(
+        &mut self,
+        format: &str,
+        path: Option<&str>,
+        stream: Option<u32>,
+        fields: Option<&[String]>,
+        mode: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Output, LangError> {
         if self.partial_capture {
             self.ensure_full_dissection().map_err(LangError::Argument)?;
         }
@@ -1771,6 +1865,10 @@ impl Session {
             .ok_or_else(|| LangError::Argument("no capture loaded; run open(path) first".into()))?;
         let fmt = ExportFormat::parse(format)
             .ok_or_else(|| LangError::Argument(format!("unknown export format: {}", format)))?;
+        let mode = match mode {
+            Some(m) => parse_follow_mode(m).map_err(LangError::Argument)?,
+            None => FollowMode::Ascii,
+        };
         let default_path;
         let path_str: &str = match path {
             Some(p) => p,
@@ -1780,7 +1878,7 @@ impl Session {
             }
         };
         let out = self
-            .do_export(&cap, fmt, path_str, stream, None, FollowMode::Ascii, None)
+            .do_export(&cap, fmt, path_str, stream, fields, mode, limit)
             .map_err(LangError::Argument)?;
         self.last_output = Some(out.clone());
         Ok(out)

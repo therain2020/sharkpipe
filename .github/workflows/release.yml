@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag name to build and publish (e.g. v0.5.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & publish release (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package release archive
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $name = "sharkpipe-$tag-windows-x86_64"
+          $stage = "dist/$name"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item -Path "target/release/sharkpipe.exe" -Destination $stage
+          Copy-Item -Path "LICENSE", "README.md", "SKILL.md" -Destination $stage
+          Compress-Archive -Path $stage -DestinationPath "dist/$name.zip" -Force
+          $hash = (Get-FileHash -Path "dist/$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) "dist/SHA256SUMS.txt"),
+            "$hash  $name.zip`n",
+            (New-Object System.Text.UTF8Encoding $false)
+          )
+          Write-Host "Created dist/$name.zip ($hash)"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: sharkpipe ${{ inputs.tag || github.ref_name }}
+          files: |
+            dist/sharkpipe-${{ inputs.tag || github.ref_name }}-windows-x86_64.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+          draft: false
+          prerelease: false

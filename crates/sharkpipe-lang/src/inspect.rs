@@ -4,6 +4,22 @@ use crate::gbnf::PIPE_DSL_GBNF;
 use crate::LangError;
 use sharkpipe_core::catalog::{self, FieldDef, ProtocolDef, PROTOCOLS};
 
+const TOPICS: &[&str] = &[
+    "dsl",
+    "filter-syntax",
+    "gbnf",
+    "protocols",
+    "stats",
+    "names",
+    "schema",
+    "ddl",
+    "asn1",
+    "evidence",
+    "output-schema",
+    "limits",
+    "recipes",
+];
+
 pub fn inspect(topic: Option<&str>) -> Result<String, LangError> {
     match topic {
         None | Some("") | Some("topics") => Ok(topics_text()),
@@ -19,15 +35,76 @@ pub fn inspect(topic: Option<&str>) -> Result<String, LangError> {
         Some("evidence") => Ok(evidence_text()),
         Some("output-schema") => Ok(output_schema_text()),
         Some("limits") => Ok(limits_text()),
+        Some("recipes") => Ok(recipes_text()),
         Some(t) => {
             if let Some(proto) = t.strip_prefix("fields:") {
                 Ok(fields_text(proto)?)
             } else if let Some(proto) = t.strip_prefix("protocol:") {
                 Ok(protocol_text(proto)?)
             } else {
-                Err(LangError::Argument(format!("unknown topic: {}", t)))
+                Err(unknown_topic_error(t))
             }
         }
+    }
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j] + cost)
+                .min(prev[j + 1] + 1)
+                .min(cur[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+fn closest<'a>(name: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    let max = if name.chars().count() <= 6 { 2 } else { 3 };
+    let mut best: Option<(usize, &'a str)> = None;
+    for cand in candidates {
+        let d = levenshtein(name, cand);
+        if d <= max {
+            match best {
+                Some((bd, _)) if bd <= d => {}
+                _ => best = Some((d, cand)),
+            }
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
+fn protocol_list() -> String {
+    PROTOCOLS
+        .iter()
+        .map(|p| p.abbrev)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn unknown_topic_error(t: &str) -> LangError {
+    if t == "fields" || t == "protocol" {
+        return LangError::Argument(format!(
+            "unknown topic: {}; use {}:<proto> (e.g. {}:ip). Supported protocols: {}",
+            t, t, t, protocol_list()
+        ));
+    }
+    match closest(t, TOPICS) {
+        Some(sugg) => LangError::Argument(format!(
+            "unknown topic: {} (did you mean {}?)",
+            t, sugg
+        )),
+        None => LangError::Argument(format!(
+            "unknown topic: {}; run inspect() with no topic to list all topics",
+            t
+        )),
     }
 }
 
@@ -46,6 +123,7 @@ fn topics_text() -> String {
         "evidence - show ranges/raw and findings evidence",
         "output-schema - shape of the Output JSON returned by eval",
         "limits - row, value and buffer limits",
+        "recipes - 10 common analysis recipes (pipe scripts + fields)",
         "protocols - all supported protocol abbreviations",
     ]
     .join("\n")
@@ -57,7 +135,7 @@ Grammar: script := stmt (sep stmt)* ; stmt := IDENT "(" args? ")" ; args := arg 
 
 Commands:
   open(path, max_frames?, keylog?, tshark?, key?, resolve?, schema?)  load pcap/pcapng; resets filter/annotations; keylog=SSLKEYLOGFILE path (env SSLKEYLOGFILE fallback); key=RSA private key PEM path (or inline PEM) for RSA key exchange; resolve=true enables online PTR reverse DNS (non-deterministic, opt-in); schema=path to a protocol schema JSON (see inspect("schema")); tshark=true uses tshark fallback for unknown protocols; strict=true enforces invariants
-  summary()                                        frames, bytes, duration, protocols, streams, findings count
+  summary()                                        frames, bytes, duration, protocols, streams, findings count (text adds one line per finding)
   protocols()                                      protocol layer table: name frames bytes pct%
   conversations(limit=20)                          flows: stream proto client -> server packets bytes duration
   stats(limit=20)                                  per-flow TCP metrics: packets bytes c2s/s2c retransmissions dup_acks zero_windows rtt_syn/rtt_avg (ms)
@@ -81,7 +159,11 @@ Examples:
   open("cap.pcapng") | filter("tcp.flags.rst == 1") | show(frame=3, ranges=true, raw=true)
   open("cap.pcapng") | stats(limit=5) | endpoints() | timeline(bucket=0.5)
   open("cap.pcapng") | findings(evidence=true)
-  define(schema="myproto.json") | open("cap.pcapng") | filter("myproto.type == 1") | select(frame, myproto.type)"##;
+  define(schema="myproto.json") | open("cap.pcapng") | filter("myproto.type == 1") | select(frame, myproto.type)
+
+Multi-statement scripts: every top-level statement produces an output, in order
+(eval prints all of them; --json returns {"outputs":[...]} for 2+ statements, and
+the single Output object unchanged for 1 statement)."##;
     text.to_string()
 }
 
@@ -197,7 +279,9 @@ Field names must start with "<name>." and use lowercase letters, digits, '_' or 
 Example: define(schema="{\"name\":\"myproto\",\"match\":{\"ports\":[9999],\"proto\":\"udp\"},\"fields\":[{\"name\":\"myproto.type\",\"offset\":0,\"size\":2,\"type\":\"u16\"}]}")
          | open("cap.pcapng") | filter("myproto.type == 1") | select(frame, myproto.type)
 Note: define(...) before open applies to that open; define(...) with a capture already open re-dissects
-its raw frames and re-applies the current filter. undo() reverts both the schema and the capture."#;
+its raw frames and re-applies the current filter. The schema and the re-dissected capture are both
+snapshotted: revert them with the session-level undo (MCP tx tool action="undo", or Session::tx("undo")
+from embedding code) — undo is not a DSL command and cannot be called inside a pipe script."#;
     text.to_string()
 }
 
@@ -271,10 +355,25 @@ fn protocols_text() -> String {
         .join("\n")
 }
 
+fn unknown_protocol_error(kind: &str, proto: &str) -> LangError {
+    let abbrs: Vec<&str> = PROTOCOLS.iter().map(|p| p.abbrev).collect();
+    match closest(proto, &abbrs) {
+        Some(sugg) => LangError::Argument(format!(
+            "unknown topic/protocol: {}:{} (did you mean {}:{}?)",
+            kind, proto, kind, sugg
+        )),
+        None => LangError::Argument(format!(
+            "unknown topic/protocol: {}:{}; run inspect(\"protocols\") for supported protocols: {}",
+            kind,
+            proto,
+            protocol_list()
+        )),
+    }
+}
+
 fn fields_text(proto: &str) -> Result<String, LangError> {
-    let def = catalog::protocol(proto).ok_or_else(|| {
-        LangError::Argument(format!("unknown topic/protocol: fields:{}", proto))
-    })?;
+    let def = catalog::protocol(proto)
+        .ok_or_else(|| unknown_protocol_error("fields", proto))?;
     Ok(format_protocol_fields(def, true))
 }
 
@@ -312,9 +411,8 @@ fn sample_filters(def: &ProtocolDef) -> Vec<String> {
 }
 
 fn protocol_text(proto: &str) -> Result<String, LangError> {
-    let def = catalog::protocol(proto).ok_or_else(|| {
-        LangError::Argument(format!("unknown topic/protocol: protocol:{}", proto))
-    })?;
+    let def = catalog::protocol(proto)
+        .ok_or_else(|| unknown_protocol_error("protocol", proto))?;
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!("{} — {}", def.abbrev, def.name));
     lines.push("fields:".to_string());
@@ -331,6 +429,11 @@ fn protocol_text(proto: &str) -> Result<String, LangError> {
 fn output_schema_text() -> String {
     let text = r#"Every eval statement returns Output JSON:
   {"command": "<last command name>", "text": "<concise LLM-facing text>", "data": <JSON object>}
+Multi-statement scripts: eval prints every statement's text in order (single statement unchanged);
+--json returns the single Output data object unchanged for 1 statement, and
+{"outputs": [Output, Output, ...]} (command "multi") for 2+ statements.
+MCP eval tool: content[0].text carries the text; structuredContent carries the Output JSON
+({"command", "text", "data"} for one statement, or {"command": "multi", "text", "data": {"outputs": [...]}}).
 Common `data` shapes:
   open / summary: capture summary {frames, bytes, duration_s, protocols:[{name, frames, bytes, pct}], streams, findings_count} (+ invariants_ok, source for open)
   protocols: {protocols:[{name, frames, bytes, pct}]}
@@ -357,7 +460,7 @@ Errors carry {statement (1-based), command, message}."#;
 
 fn limits_text() -> String {
     [
-        "select: rows default 50, max 500; each field value truncated to 200 chars (\"...\" suffix)",
+        "select: rows default 50, max 500; each field value truncated to 200 chars (\"...\" suffix); unknown fields error with suggestions",
         "conversations: limit default 20",
         "stats: limit default 20",
         "endpoints: limit default 20",
@@ -365,10 +468,55 @@ fn limits_text() -> String {
         "findings: limit default 50; evidence snippet up to 64 bytes of the finding's layer",
         "follow: byte limit default 4096; follow text capped at 200 lines",
         "show: text capped at 120 lines; field values truncated to 200 chars; raw dump default 256 bytes, max 1024",
-        "summary/open text: compact, ~2 lines (<= ~250 tokens)",
+        "summary/open text: compact (~2 lines); summary adds one line per finding (up to 8, titles <= 60 chars, frames <= 8 listed)",
         "define: one schema per call; schemas accumulate until tx reset (not cleared by open)",
-        "undo history: capped at 32 snapshots (open/filter/limit/annotate/define are undoable)",
+        "undo history: capped at 32 snapshots (open/filter/limit/annotate/define are undoable via session tx, not a DSL command)",
         "prefilter: open(...)+filter(l2-l4 fields) skips the stream post-pass; the next command that needs app layers lazily re-dissects from raw frames",
     ]
     .join("\n")
+}
+
+fn recipes_text() -> String {
+    let text = r#"Common analysis recipes (pipe scripts; each line is a complete script):
+
+1. Top DNS queried names
+   open("cap.pcapng") | filter("dns.flags.response == 0") | select(frame, dns.qry.name, dns.qry.type, limit=20)
+   fields: dns.flags.response, dns.qry.name, dns.qry.type
+
+2. TLS SNI / JA3 inventory
+   open("cap.pcapng") | filter("tls.handshake.type == 1") | select(frame, ip.src, tls.handshake.extensions_server_name, tls.handshake.ja3)
+   fields: tls.handshake.type, tls.handshake.extensions_server_name, tls.handshake.ja3
+
+3. HTTP cleartext credentials
+   open("cap.pcapng") | filter("http.authorization") | select(frame, http.host, http.request.uri, http.authorization, limit=20)
+   fields: http.authorization, http.host, http.request.uri (also finding http_basic_auth)
+
+4. TCP retransmission hotspots
+   open("cap.pcapng") | stats(limit=20)
+   fields: stats rows retransmissions/dup_acks/zero_windows; filter("tcp.analysis.retransmission == true")
+
+5. Reassemble an HTTP conversation
+   open("cap.pcapng") | conversations(limit=20) | follow(stream=0, mode="ascii", limit=4096)
+   fields: conversations stream/proto/client/server; follow(stream, mode="ascii"|"hex"|"raw")
+
+6. Decrypt TLS with a keylog (or RSA key)
+   open("cap.pcapng", keylog="sslkeylog.txt") | filter("http") | select(frame, http.request.method, http.host, http.request.uri)
+   fields: http.request.method, http.host, http.request.uri; use key="server.pem" for RSA key exchange
+
+7. Timeline of a capture
+   open("cap.pcapng") | timeline(bucket=1.0, limit=60)
+   fields: timeline rows start_sec/frames/bytes; bucket = seconds
+
+8. Teach an unknown protocol with a DDL schema
+   define(schema="schemas/coap.json") | open("cap.pcapng") | filter("coap") | select(frame, coap.code, coap.message_id)
+   fields: coap.code, coap.message_id; see inspect("schema") and inspect("ddl")
+
+9. Compare two captures with diff()
+   open("a.pcapng") | diff("b.pcapng")
+   fields: frames_delta, protocols_added, protocols_removed, findings_delta
+
+10. Audit findings with evidence
+   open("cap.pcapng") | findings(severity="medium", evidence=true)
+   fields: severity, category, title, frames, evidence (frame/protocol/start/end/hex); drill into show(frame=1, ranges=true, raw=true)"#;
+    text.to_string()
 }

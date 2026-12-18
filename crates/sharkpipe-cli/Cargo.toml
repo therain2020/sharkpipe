@@ -3,6 +3,10 @@ name = "sharkpipe-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description.workspace = true
 
 [[bin]]
@@ -10,7 +14,7 @@ name = "sharkpipe"
 path = "src/main.rs"
 
 [dependencies]
-clap = { workspace = true }
+clap = { workspace = true, features = ["suggestions"] }
 serde_json = { workspace = true }
 sharkpipe-core = { path = "../sharkpipe-core" }
 sharkpipe-lang = { path = "../sharkpipe-lang" }

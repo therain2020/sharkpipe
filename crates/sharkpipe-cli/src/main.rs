@@ -12,6 +12,9 @@ struct Cli {
     /// SSLKEYLOGFILE used to decrypt TLS streams
     #[arg(long = "keylog", global = true, value_name = "FILE")]
     keylog: Option<String>,
+    /// RSA private key PEM used to decrypt RSA key-exchange TLS streams
+    #[arg(long = "key", global = true, value_name = "PEM")]
+    key: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -88,7 +91,12 @@ enum Command {
         no_resolve: bool,
     },
     /// Run the MCP server over stdio
-    Mcp,
+    #[command(after_help = "Use `sharkpipe mcp --print-config` to print a ready-to-paste mcpServers JSON block (absolute executable path + args [\"mcp\"]) for MCP clients.")]
+    Mcp {
+        /// Print a ready-to-paste MCP client config JSON block and exit
+        #[arg(long)]
+        print_config: bool,
+    },
     /// List capture devices or capture live traffic to a pcapng file
     #[command(after_long_help = "With rotation options (--rotate-size / --rotate-seconds / --ring) output files are numbered next to --out: cap.pcapng -> cap-00001.pcapng, cap-00002.pcapng, ...")]
     Live {
@@ -168,8 +176,31 @@ fn print_output(out: &Output, json: bool) {
     }
 }
 
-fn eval_script(src: &str, strict: bool, json: bool) {
+fn session_with_key(key: Option<&str>) -> Session {
     let mut session = Session::new();
+    if let Some(k) = key {
+        session.set_default_key(Some(k.to_string()));
+    }
+    session
+}
+
+/// Evaluate a script and print every top-level statement's output in order
+/// (single-statement output is byte-identical to the old behavior).
+fn eval_script(src: &str, strict: bool, json: bool, key: Option<&str>) {
+    let mut session = session_with_key(key);
+    match session.eval_all(src, strict) {
+        Ok(outputs) => {
+            let out = sharkpipe_lang::combine_outputs(&outputs);
+            print_output(&out, json);
+        }
+        Err(e) => fail(&e.to_string()),
+    }
+}
+
+/// Evaluate an internally built script (`summary`, `list`, `live --summary`)
+/// and print only the final command's output, as before.
+fn eval_script_last(src: &str, strict: bool, json: bool, key: Option<&str>) {
+    let mut session = session_with_key(key);
     match session.eval(src, strict) {
         Ok(out) => print_output(&out, json),
         Err(e) => fail(&e.to_string()),
@@ -211,6 +242,7 @@ fn run_tshark(
     format: Option<&str>,
     fields: &[String],
     count: Option<u32>,
+    key: Option<&str>,
 ) {
     if let Some(fmt) = format {
         if fmt != "fields" {
@@ -227,7 +259,14 @@ fn run_tshark(
         },
         None => None,
     };
-    let capture = match Capture::from_file(read) {
+    let mut options = sharkpipe_core::CaptureOptions::default();
+    options.key = key.map(str::to_string);
+    if let Ok(kp) = std::env::var("SSLKEYLOGFILE") {
+        if let Ok(content) = std::fs::read_to_string(&kp) {
+            options.keylog = Some(content);
+        }
+    }
+    let capture = match Capture::from_file_with_options(read, &options) {
         Ok(c) => c,
         Err(e) => fail(&format!("failed to open '{}': {}", read, e)),
     };
@@ -276,6 +315,17 @@ fn main() {
         // Session::open reads SSLKEYLOGFILE as the default keylog source.
         std::env::set_var("SSLKEYLOGFILE", keylog);
     }
+    // Resolve --key (inline PEM or path) once; the PEM is threaded into the
+    // Session (all DSL subcommands) and the tshark-compatible path.
+    let key_pem: Option<String> = match cli.key.as_deref() {
+        Some(spec) if spec.contains("-----BEGIN") => Some(spec.to_string()),
+        Some(spec) if spec.trim().is_empty() => None,
+        Some(spec) => match std::fs::read_to_string(spec) {
+            Ok(pem) => Some(pem),
+            Err(e) => fail(&format!("key '{}': {}", spec, e)),
+        },
+        None => None,
+    };
     match cli.command {
         Command::Eval {
             script,
@@ -284,6 +334,12 @@ fn main() {
             strict,
             json,
         } => {
+            if stdin && expr.is_some() {
+                fail("use either -e or --stdin, not both");
+            }
+            if stdin && script.is_some() && script.as_deref() != Some("-") {
+                fail("use either a positional script or --stdin, not both");
+            }
             let read_stdin = stdin || script.as_deref() == Some("-") || expr.as_deref() == Some("-");
             let src = if read_stdin {
                 let mut buf = String::new();
@@ -302,7 +358,7 @@ fn main() {
                     )
                     .exit();
             };
-            eval_script(&src, strict, json);
+            eval_script(&src, strict, json, key_pem.as_deref());
         }
         Command::Inspect { topic } => {
             let session = Session::new();
@@ -313,7 +369,7 @@ fn main() {
         }
         Command::Summary { file, json } => {
             let src = format!("open(\"{}\") | summary()", escape_script_string(&file));
-            eval_script(&src, false, json);
+            eval_script_last(&src, false, json, key_pem.as_deref());
         }
         Command::List {
             file,
@@ -339,7 +395,7 @@ fn main() {
             }
             src.push_str(&format!(" | select({})", field_list.join(", ")));
             src.push_str(&format!(" | limit({})", limit));
-            eval_script(&src, false, json);
+            eval_script_last(&src, false, json, key_pem.as_deref());
         }
         Command::Tshark {
             read,
@@ -352,10 +408,32 @@ fn main() {
             // `-n` is accepted for compatibility; capture dissection is already
             // deterministic and performs no online name resolution.
             let _ = no_resolve;
-            run_tshark(&read, filter.as_deref(), format.as_deref(), &fields, count);
+            run_tshark(
+                &read,
+                filter.as_deref(),
+                format.as_deref(),
+                &fields,
+                count,
+                key_pem.as_deref(),
+            );
         }
-        Command::Mcp => {
-            if let Err(e) = sharkpipe_mcp::run_stdio() {
+        Command::Mcp { print_config } => {
+            if print_config {
+                match std::env::current_exe() {
+                    Ok(exe) => {
+                        let exe = exe.canonicalize().unwrap_or(exe);
+                        // Strip the Windows verbatim prefix (\\?\) so the
+                        // command works with MCP clients.
+                        let raw = exe.to_string_lossy().to_string();
+                        let path = match raw.strip_prefix(r"\\?\") {
+                            Some(stripped) => std::path::PathBuf::from(stripped),
+                            None => std::path::PathBuf::from(raw),
+                        };
+                        println!("{}", sharkpipe_mcp::print_config_json(&path));
+                    }
+                    Err(e) => fail(&format!("failed to resolve current executable: {}", e)),
+                }
+            } else if let Err(e) = sharkpipe_mcp::run_stdio() {
                 fail(&e.to_string());
             }
         }
@@ -444,7 +522,7 @@ fn main() {
                                 let p = f.path.to_string_lossy();
                                 let src =
                                     format!("open(\"{}\") | summary()", escape_script_string(&p));
-                                eval_script(&src, false, false);
+                                eval_script_last(&src, false, false, key_pem.as_deref());
                             }
                         }
                     }
@@ -460,7 +538,7 @@ fn main() {
                         if summary {
                             let src =
                                 format!("open(\"{}\") | summary()", escape_script_string(&out));
-                            eval_script(&src, false, false);
+                            eval_script_last(&src, false, false, key_pem.as_deref());
                         }
                     }
                     Err(e) => fail(&e.to_string()),

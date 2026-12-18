@@ -1,6 +1,49 @@
 use serde_json::{json, Value};
+use sharkpipe_core::pcap::write_pcapng;
+use sharkpipe_core::RawFrame;
 use sharkpipe_lang::Session;
-use sharkpipe_mcp::{handle_request, tool_definitions, tool_schema_chars, TOOL_SCHEMA_MAX_CHARS};
+use sharkpipe_mcp::{
+    handle_request, print_config_json, tool_definitions, tool_schema_chars, TOOL_SCHEMA_MAX_CHARS,
+};
+
+/// Write a tiny 1-frame capture (ethernet + unknown ethertype -> data layer).
+fn write_capture(tag: &str) -> String {
+    let mut frame = vec![0u8; 14];
+    frame[0..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 2]);
+    frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+    frame[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
+    frame.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    let raw = vec![RawFrame {
+        number: 1,
+        ts_sec: 1_700_000_000,
+        ts_nsec: 0,
+        captured_len: frame.len() as u32,
+        original_len: frame.len() as u32,
+        link_type: 1,
+        interface_id: 0,
+        data: frame,
+    }];
+    let bytes = write_pcapng(&raw);
+    let path = std::env::temp_dir().join(format!(
+        "sharkpipe-mcp-test-{}-{}.pcapng",
+        std::process::id(),
+        tag
+    ));
+    std::fs::write(&path, bytes).unwrap();
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn call_tool(session: &mut Session, id: i64, name: &str, args: Value) -> Value {
+    handle_request(
+        session,
+        req(
+            Some(json!(id)),
+            "tools/call",
+            json!({"name": name, "arguments": args}),
+        ),
+    )
+    .expect("tools/call must answer")
+}
 
 fn req(id: Option<Value>, method: &str, params: Value) -> Value {
     let mut obj = serde_json::Map::new();
@@ -52,6 +95,18 @@ fn tool_definitions_shape() {
     for f in ["pcapng", "stream", "json", "csv", "findings"] {
         assert!(formats.iter().any(|v| v == f), "export enum missing {}", f);
     }
+    // export gained fields/mode/limit
+    let props = export["inputSchema"]["properties"].as_object().unwrap();
+    for k in ["fields", "mode", "limit"] {
+        assert!(props.contains_key(k), "export schema missing property {}", k);
+    }
+    assert_eq!(props["fields"]["type"], "array");
+    assert_eq!(props["fields"]["items"]["type"], "string");
+    let modes = props["mode"]["enum"].as_array().unwrap();
+    for m in ["ascii", "hex", "raw"] {
+        assert!(modes.iter().any(|v| v == m), "mode enum missing {}", m);
+    }
+    assert_eq!(props["limit"]["type"], "integer");
 }
 
 #[test]
@@ -80,6 +135,11 @@ fn initialize_and_protocol_flow() {
     assert!(resp["result"]["capabilities"]["tools"].is_object());
     assert_eq!(resp["result"]["serverInfo"]["name"], "sharkpipe");
     assert!(!resp["result"]["serverInfo"]["version"].as_str().unwrap().is_empty());
+    let instructions = resp["result"]["instructions"]
+        .as_str()
+        .expect("initialize result must include instructions");
+    assert!(instructions.contains("recipes"), "instructions: {}", instructions);
+    assert!(instructions.contains("open("), "instructions: {}", instructions);
 
     // initialize echoes client protocolVersion
     let resp = handle_request(
@@ -278,4 +338,180 @@ fn stdio_process_smoke() {
     let r2: Value = serde_json::from_str(&lines[2]).unwrap();
     assert_eq!(r2["id"], 2);
     assert_eq!(r2["result"], json!({}));
+}
+
+#[test]
+fn eval_returns_structured_content_with_text() {
+    let path = write_capture("eval-structured");
+    let mut session = Session::new();
+
+    // Multi-statement script: structuredContent is an Output object whose
+    // data.outputs lists every statement in order.
+    let resp = call_tool(
+        &mut session,
+        1,
+        "eval",
+        json!({"script": format!("open(\"{}\") | summary()", path)}),
+    );
+    let result = &resp["result"];
+    assert_eq!(result["isError"], false);
+    assert_eq!(result["content"][0]["type"], "text");
+    let text = text_of(result);
+    assert!(text.contains("opened "), "text: {}", text);
+    assert!(text.contains("summary: "), "text: {}", text);
+    let sc = &result["structuredContent"];
+    assert_eq!(sc["command"], "multi");
+    assert_eq!(sc["text"], text);
+    let outputs = sc["data"]["outputs"].as_array().expect("outputs array");
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0]["command"], "open");
+    assert_eq!(outputs[1]["command"], "summary");
+    assert_eq!(outputs[1]["data"]["frames"], 1);
+
+    // Single-statement script: structuredContent is the plain Output object.
+    let resp = call_tool(
+        &mut session,
+        2,
+        "eval",
+        json!({"script": format!("open(\"{}\")", path)}),
+    );
+    let result = &resp["result"];
+    assert_eq!(result["isError"], false);
+    let sc = &result["structuredContent"];
+    assert_eq!(sc["command"], "open");
+    assert_eq!(sc["data"]["frames"], 1);
+    assert!(sc["text"].as_str().unwrap().contains("opened "));
+    assert!(sc["data"].get("outputs").is_none());
+
+    // Errors stay plain text with isError=true and no structuredContent.
+    let mut empty = Session::new();
+    let resp = call_tool(&mut empty, 3, "eval", json!({"script": "summary()"}));
+    assert_eq!(resp["result"]["isError"], true);
+    assert!(text_of(&resp["result"]).starts_with("error:"));
+    assert!(resp["result"].get("structuredContent").is_none());
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn mcp_errors_include_suggestions() {
+    let path = write_capture("mcp-suggestions");
+    let mut session = Session::new();
+
+    let resp = call_tool(
+        &mut session,
+        1,
+        "inspect",
+        json!({"topic": "receipes"}),
+    );
+    assert_eq!(resp["result"]["isError"], true);
+    assert!(
+        text_of(&resp["result"]).contains("did you mean recipes?"),
+        "text: {}",
+        text_of(&resp["result"])
+    );
+
+    let resp = call_tool(&mut session, 2, "inspect", json!({"topic": "fields"}));
+    assert_eq!(resp["result"]["isError"], true);
+    assert!(text_of(&resp["result"]).contains("fields:<proto>"));
+
+    let _ = call_tool(
+        &mut session,
+        3,
+        "eval",
+        json!({"script": format!("open(\"{}\")", path)}),
+    );
+    let resp = call_tool(
+        &mut session,
+        4,
+        "eval",
+        json!({"script": "select(ip.sr)"}),
+    );
+    assert_eq!(resp["result"]["isError"], true);
+    assert!(
+        text_of(&resp["result"]).contains("did you mean ip.src?"),
+        "text: {}",
+        text_of(&resp["result"])
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn export_tool_supports_fields_mode_limit() {
+    let path = write_capture("export-opts");
+    let mut session = Session::new();
+    let _ = call_tool(
+        &mut session,
+        1,
+        "eval",
+        json!({"script": format!("open(\"{}\")", path)}),
+    );
+
+    let csv = std::env::temp_dir().join(format!(
+        "sharkpipe-mcp-export-{}.csv",
+        std::process::id()
+    ));
+    let csv_s = csv.to_string_lossy().to_string();
+    let resp = call_tool(
+        &mut session,
+        2,
+        "export",
+        json!({
+            "format": "csv",
+            "path": csv_s,
+            "fields": ["frame", "frame.number"]
+        }),
+    );
+    assert_eq!(
+        resp["result"]["isError"],
+        false,
+        "export failed: {}",
+        text_of(&resp["result"])
+    );
+    assert!(text_of(&resp["result"]).starts_with("wrote "));
+    let content = std::fs::read_to_string(&csv).expect("csv written");
+    assert!(content.starts_with("frame,frame.number"), "csv:\n{}", content);
+
+    // Invalid mode is reported as a tool error.
+    let resp = call_tool(
+        &mut session,
+        3,
+        "export",
+        json!({"format": "csv", "path": csv.to_string_lossy(), "mode": "bogus"}),
+    );
+    assert_eq!(resp["result"]["isError"], true);
+    assert!(text_of(&resp["result"]).contains("invalid follow mode"));
+
+    // Wrong argument types are reported as tool errors.
+    let resp = call_tool(
+        &mut session,
+        4,
+        "export",
+        json!({"format": "csv", "path": csv.to_string_lossy(), "fields": "frame"}),
+    );
+    assert_eq!(resp["result"]["isError"], true);
+    assert!(text_of(&resp["result"]).contains("fields"));
+
+    let resp = call_tool(
+        &mut session,
+        5,
+        "export",
+        json!({"format": "csv", "path": csv.to_string_lossy(), "limit": -1}),
+    );
+    assert_eq!(resp["result"]["isError"], true);
+    assert!(text_of(&resp["result"]).contains("limit"));
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&csv);
+}
+
+#[test]
+fn print_config_json_shape() {
+    let exe = std::path::Path::new("C:\\opt\\sharkpipe\\sharkpipe.exe");
+    let text = print_config_json(exe);
+    let v: Value = serde_json::from_str(&text).expect("valid JSON");
+    assert_eq!(v["mcpServers"]["sharkpipe"]["command"], json!("C:\\opt\\sharkpipe\\sharkpipe.exe"));
+    assert_eq!(v["mcpServers"]["sharkpipe"]["args"], json!(["mcp"]));
+    assert_eq!(v.as_object().unwrap().len(), 1);
 }

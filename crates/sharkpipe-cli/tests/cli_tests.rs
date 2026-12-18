@@ -199,12 +199,14 @@ fn summary_and_eval_json_on_capture() {
     assert!(out.status.success(), "eval --json failed: {}", stderr);
     let data: serde_json::Value =
         serde_json::from_str(&stdout).expect("eval --json stdout must be valid JSON");
-    assert!(
-        data.get("frames").is_some(),
-        "summary JSON should have 'frames', got: {}",
-        stdout
-    );
-    assert_eq!(data["frames"], 3);
+    // `open(...) | summary()` is a 2-statement script: both outputs are kept.
+    let outputs = data["outputs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("multi-statement JSON should have 'outputs', got: {}", stdout));
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0]["command"], "open");
+    assert_eq!(outputs[1]["command"], "summary");
+    assert_eq!(outputs[1]["data"]["frames"], 3);
 
     // positional script form works too
     let out = run(&["eval", &script]);
@@ -250,4 +252,207 @@ fn list_subcommand_builds_pipe_script() {
     assert!(!String::from_utf8_lossy(&out.stdout).trim().is_empty());
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn eval_rejects_expr_and_stdin_together() {
+    let out = run(&["eval", "-e", "summary()", "--stdin"]);
+    assert_eq!(out.status.code(), Some(1), "must exit non-zero");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("use either -e or --stdin, not both"),
+        "stderr: {}",
+        stderr
+    );
+}
+
+#[test]
+fn eval_multi_statement_prints_all_outputs() {
+    let path = write_tiny_capture();
+    let path_str = path.to_string_lossy().to_string();
+    let script = format!(
+        "open(\"{}\")\nsummary()\nendpoints()",
+        escape_script_string(&path_str)
+    );
+
+    let out = run(&["eval", "-e", &script]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "multi eval failed: {}", stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let open_pos = stdout.find("opened ").expect("open output missing");
+    let summary_pos = stdout.find("summary: ").expect("summary output missing");
+    let endpoints_pos = stdout.find("pkts").expect("endpoints output missing");
+    assert!(
+        open_pos < summary_pos && summary_pos < endpoints_pos,
+        "outputs must appear in order:\n{}",
+        stdout
+    );
+
+    let out = run(&["eval", "-e", &script, "--json"]);
+    assert!(out.status.success());
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    let outputs = data["outputs"].as_array().expect("outputs array");
+    assert_eq!(outputs.len(), 3);
+    assert_eq!(outputs[0]["command"], "open");
+    assert_eq!(outputs[1]["command"], "summary");
+    assert_eq!(outputs[2]["command"], "endpoints");
+
+    // Single-statement --json output is unchanged (plain data object).
+    let single = format!("open(\"{}\")", escape_script_string(&path_str));
+    let out = run(&["eval", "-e", &single, "--json"]);
+    assert!(out.status.success());
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(data["frames"], 3);
+    assert!(data.get("outputs").is_none());
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn key_flag_is_parsed_and_threaded_into_open() {
+    let path = write_tiny_capture();
+    let path_str = path.to_string_lossy().to_string();
+    let pem_path =
+        std::env::temp_dir().join(format!("sharkpipe-cli-test-key-{}.pem", std::process::id()));
+    std::fs::write(
+        &pem_path,
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34GkxFhD90vcN\n-----END RSA PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    let pem_str = pem_path.to_string_lossy().to_string();
+
+    // Accepted for summary / eval / tshark.
+    let out = run(&["--key", &pem_str, "summary", &path_str]);
+    assert!(
+        out.status.success(),
+        "--key summary failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("3 frames"));
+
+    let out = run(&[
+        "--key",
+        &pem_str,
+        "eval",
+        "-e",
+        &format!("open(\"{}\") | summary()", escape_script_string(&path_str)),
+    ]);
+    assert!(
+        out.status.success(),
+        "--key eval failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run(&["--key", &pem_str, "tshark", "-r", &path_str]);
+    assert!(
+        out.status.success(),
+        "--key tshark failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Missing key file fails cleanly, proving the flag reaches open().
+    let out = run(&["--key", "no-such-key.pem", "summary", &path_str]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no-such-key.pem"), "stderr: {}", stderr);
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&pem_path);
+}
+
+#[test]
+fn summary_text_lists_findings() {
+    let path = write_tiny_capture();
+    let path_str = path.to_string_lossy().to_string();
+    let out = run(&["summary", &path_str]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "summary failed: {}", stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(stdout.contains("findings:"), "stdout: {}", stdout);
+    assert!(stdout.contains("[info] http_cleartext"), "stdout: {}", stdout);
+    assert!(stdout.contains("(frames 3)"), "stdout: {}", stdout);
+    assert!(stdout.lines().count() <= 6, "stdout too long: {}", stdout);
+
+    // --json stays the structured summary object.
+    let out = run(&["summary", &path_str, "--json"]);
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["frames"], 3);
+    assert_eq!(data["findings_count"], 1);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn clap_suggests_similar_subcommand() {
+    let out = run(&["summray"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("'summary'"),
+        "expected subcommand suggestion, got: {}",
+        stderr
+    );
+}
+
+#[test]
+fn inspect_fields_without_colon_and_recipes_topic() {
+    let out = run(&["inspect", "fields"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("fields:<proto>"), "stderr: {}", stderr);
+    assert!(
+        stderr.contains("tcp"),
+        "stderr should mention protocols: {}",
+        stderr
+    );
+
+    let out = run(&["inspect", "recipes"]);
+    assert!(
+        out.status.success(),
+        "inspect recipes failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("1."), "stdout: {}", stdout);
+
+    let out = run(&["inspect", "receipes"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("did you mean recipes?"),
+        "stderr: {}",
+        stderr
+    );
+}
+
+#[test]
+fn mcp_print_config_emits_ready_json() {
+    let out = run(&["mcp", "--print-config"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "mcp --print-config failed: {}", stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let cfg: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
+    let server = &cfg["mcpServers"]["sharkpipe"];
+    assert_eq!(server["args"], serde_json::json!(["mcp"]));
+    let command = server["command"].as_str().expect("command string");
+    assert!(
+        !command.starts_with(r"\\?\"),
+        "command must not use the verbatim prefix: {}",
+        command
+    );
+    let p = std::path::Path::new(command);
+    assert!(
+        p.is_absolute(),
+        "command must be an absolute path: {}",
+        command
+    );
+    assert!(
+        p.exists(),
+        "command must point at the executable: {}",
+        command
+    );
+
+    let help = run(&["mcp", "--help"]);
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("--print-config"), "help: {}", help_text);
 }

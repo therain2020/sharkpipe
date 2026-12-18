@@ -48,6 +48,9 @@ fn tcp_udp_frame(n: u16, payload: &[u8]) -> Vec<u8> {
 }
 
 fn capture_file(frames: usize) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let mut raws = Vec::new();
     for i in 0..frames {
         let data = tcp_udp_frame(i as u16 + 1, b"hello");
@@ -64,9 +67,10 @@ fn capture_file(frames: usize) -> String {
     }
     let bytes = write_pcapng(&raws);
     let path = std::env::temp_dir().join(format!(
-        "sharkpipe_select_limit_{}_{}.pcapng",
+        "sharkpipe_select_limit_{}_{}_{}.pcapng",
         std::process::id(),
-        frames
+        frames,
+        n
     ));
     std::fs::write(&path, bytes).unwrap();
     path.to_string_lossy().replace('\\', "/")

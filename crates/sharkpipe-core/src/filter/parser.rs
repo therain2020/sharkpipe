@@ -109,7 +109,7 @@ fn levenshtein(a: &str, b: &str) -> usize {
 }
 
 /// Suggest the closest known field name (same protocol prefix, edit distance <= 2).
-fn suggest_field(name: &str, extra: &[String]) -> Option<String> {
+pub(super) fn suggest_field(name: &str, extra: &[String]) -> Option<String> {
     let prefix = name.split('.').next().unwrap_or(name);
     let mut best: Option<(usize, String)> = None;
     let mut candidates: Vec<&str> = catalog_field_names().collect();

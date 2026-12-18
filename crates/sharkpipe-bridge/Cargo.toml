@@ -3,6 +3,10 @@ name = "sharkpipe-bridge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Optional tshark subprocess fallback for long-tail protocols in sharkpipe"
 
 [dependencies]

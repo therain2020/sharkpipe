@@ -3,5 +3,7 @@
 **/*.rs.bk
 *.pcap
 *.pcapng
+!demo.pcapng
+!bench/bench.pcapng
 !.gitkeep
 .DS_Store

@@ -14,7 +14,7 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "eval",
-            "description": "Run a sharkpipe pipe script. Syntax: cmd() | cmd | ...; commands: open(path, keylog?, tshark?, key?, resolve?, schema?), summary(), protocols(), conversations(limit), stats(limit), endpoints(limit), timeline(bucket), define(schema), filter(\"dfilter\"), select(fields..., limit), limit(n), show(frame, ranges?, raw?), follow(stream, mode), findings(severity, evidence?), annotate(frame, note), export(format, path). Example: open(\"a.pcapng\") | filter(\"tcp\") | select(frame, ip.src, tcp.port) | limit(20). Call inspect(\"dsl\") for docs and inspect(\"stats\"/\"names\"/\"schema\"/\"evidence\") for new features. Returns concise text; failures start with \"error:\".",
+            "description": "Run a sharkpipe pipe script. Syntax: cmd() | cmd ...; commands: open(path, keylog?, tshark?, key?, resolve?, schema?), summary(), protocols(), conversations(limit), stats(limit), endpoints(limit), timeline(bucket), define(schema), filter(\"dfilter\"), select(fields..., limit), limit(n), show(frame, ranges?, raw?), follow(stream, mode), findings(severity, evidence?), annotate(frame, note), export(format, path). Example: open(\"a.pcapng\") | filter(\"tcp\") | select(frame, ip.src, tcp.port) | limit(20). Docs: inspect(\"dsl\"), inspect(\"recipes\"), inspect(\"stats\"/\"names\"/\"schema\"/\"evidence\"). Returns text + structuredContent (Output JSON); failures start with \"error:\".",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -26,7 +26,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "inspect",
-            "description": "Progressive docs. Topics: dsl, filter-syntax, gbnf, protocols, stats, names, schema, evidence, fields:<proto>, protocol:<proto>, output-schema, limits. No topic lists them. Example: inspect(\"fields:tcp\").",
+            "description": "Progressive docs. Topics: dsl, recipes, filter-syntax, gbnf, protocols, stats, names, schema, ddl, asn1, evidence, fields:<proto>, protocol:<proto>, output-schema, limits. No topic lists them. Example: inspect(\"fields:tcp\").",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -48,13 +48,16 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "export",
-            "description": "Export current selection: pcapng slice, stream text, json, csv, findings. path is the output file; stream selects the stream index for format stream.",
+            "description": "Export current selection: pcapng slice, stream text, json, csv, findings. path = output file; stream = index for stream; fields = columns for csv/json; mode = ascii|hex|raw; limit = max stream bytes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "format": {"type": "string", "enum": ["pcapng", "stream", "json", "csv", "findings"]},
                     "path": {"type": "string", "description": "output file"},
-                    "stream": {"type": "integer", "description": "stream index"}
+                    "stream": {"type": "integer", "description": "stream index"},
+                    "fields": {"type": "array", "items": {"type": "string"}, "description": "csv/json columns"},
+                    "mode": {"type": "string", "enum": ["ascii", "hex", "raw"], "description": "stream mode"},
+                    "limit": {"type": "integer", "description": "stream byte cap"}
                 },
                 "required": ["format"]
             }
@@ -81,8 +84,30 @@ fn tool_ok(text: &str) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": false})
 }
 
+fn tool_ok_structured(text: &str, structured: Value) -> Value {
+    json!({
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": structured,
+        "isError": false
+    })
+}
+
 fn tool_error(text: &str) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": true})
+}
+
+/// Ready-to-paste MCP client configuration pointing at the absolute `exe`
+/// path: `{"mcpServers":{"sharkpipe":{"command":...,"args":["mcp"]}}}`.
+pub fn print_config_json(exe: &std::path::Path) -> String {
+    let cfg = json!({
+        "mcpServers": {
+            "sharkpipe": {
+                "command": exe.to_string_lossy(),
+                "args": ["mcp"]
+            }
+        }
+    });
+    serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".to_string())
 }
 
 /// Handle a single JSON-RPC 2.0 message. Returns `None` for notifications
@@ -113,7 +138,8 @@ pub fn handle_request(session: &mut Session, req: Value) -> Option<Value> {
             json!({
                 "protocolVersion": protocol_version,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "sharkpipe", "version": env!("CARGO_PKG_VERSION")}
+                "serverInfo": {"name": "sharkpipe", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": "sharkpipe MCP workflow: eval pipe scripts such as open(path) | summary(), then filter(\"dfilter\") | select(fields...) | limit(n) to narrow, show(frame) for one packet, follow(stream) to reassemble, findings() to audit. Call inspect(\"recipes\") for common scripts and inspect()/inspect(\"dsl\") to discover topics and fields. tx checkpoint/rollback/undo/reset manage session snapshots."
             })
         }
         "ping" => json!({}),
@@ -161,8 +187,13 @@ fn handle_tool_call(
                     return Ok(tool_error("error: argument 'strict' must be a boolean"))
                 }
             };
-            Ok(match session.eval(script, strict) {
-                Ok(out) => tool_ok(&out.text),
+            Ok(match session.eval_all(script, strict) {
+                Ok(outputs) => {
+                    let combined = sharkpipe_lang::combine_outputs(&outputs);
+                    let structured =
+                        serde_json::to_value(&combined).unwrap_or(Value::Null);
+                    tool_ok_structured(&combined.text, structured)
+                }
                 Err(e) => tool_error(&format!("error: {}", e)),
             })
         }
@@ -210,12 +241,54 @@ fn handle_tool_call(
                     }
                 },
             };
-            Ok(
-                match session.export_current(format, path.as_deref(), stream) {
-                    Ok(out) => tool_ok(&out.text),
-                    Err(e) => tool_error(&format!("error: {}", e)),
+            let fields = match args.get("fields") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(items)) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for it in items {
+                        match it.as_str() {
+                            Some(s) => out.push(s.to_string()),
+                            None => {
+                                return Ok(tool_error(
+                                    "error: argument 'fields' must be an array of strings",
+                                ))
+                            }
+                        }
+                    }
+                    Some(out)
+                }
+                Some(_) => {
+                    return Ok(tool_error(
+                        "error: argument 'fields' must be an array of strings",
+                    ))
+                }
+            };
+            let mode = match opt_string(args, "mode") {
+                Ok(m) => m,
+                Err(msg) => return Ok(tool_error(&msg)),
+            };
+            let limit = match args.get("limit") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n <= usize::MAX as u64 => Some(n as usize),
+                    _ => {
+                        return Ok(tool_error(
+                            "error: argument 'limit' must be a non-negative integer",
+                        ))
+                    }
                 },
-            )
+            };
+            Ok(match session.export_current_with(
+                format,
+                path.as_deref(),
+                stream,
+                fields.as_deref(),
+                mode.as_deref(),
+                limit,
+            ) {
+                Ok(out) => tool_ok(&out.text),
+                Err(e) => tool_error(&format!("error: {}", e)),
+            })
         }
         other => Ok(tool_error(&format!("unknown tool: {}", other))),
     }

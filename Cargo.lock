@@ -50,6 +50,7 @@ checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
  "anstyle",
  "clap_lex",
+ "strsim",
 ]
 
 [[package]]
@@ -220,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "sharkpipe-bridge"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde_json",
  "sharkpipe-core",
@@ -228,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "sharkpipe-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "clap",
  "serde_json",
@@ -240,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "sharkpipe-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "md-5",
  "regex",
@@ -252,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "sharkpipe-lang"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -263,14 +264,14 @@ dependencies = [
 
 [[package]]
 name = "sharkpipe-live"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "sharkpipe-core",
 ]
 
 [[package]]
 name = "sharkpipe-mcp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -280,7 +281,13 @@ dependencies = [
 
 [[package]]
 name = "sharkpipe-tlsdecrypt"
-version = "0.4.0"
+version = "0.5.0"
+
+[[package]]
+name = "strsim"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "syn"

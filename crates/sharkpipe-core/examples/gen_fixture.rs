@@ -3,9 +3,17 @@
 //! Usage: cargo run --example gen_fixture -- [out.pcapng] [cycles]
 //!        cargo run --example gen_fixture -- [out.pcapng] --frames N
 //!
-//! Each cycle emits 20 frames (21 every 10th cycle with the extra TCP RST), so
-//! `--frames 100000` targets ~100k frames deterministically (~4976 cycles →
-//! 100,020 frames).
+//! Each cycle emits 25 frames (26 every 10th cycle with the extra TCP RST), so
+//! `--frames 100000` targets ~100k frames deterministically (4000 cycles →
+//! 100,400 frames).
+//!
+//! Per-cycle content: ARP request/reply, DHCP Discover, an HTTP/1.1 GET with
+//! `Authorization: Basic` (plus a retransmitted copy), a zero-window ACK from
+//! the server, the 200 OK response, FIN/FIN-ACK, DNS query/response for
+//! `example.com`, a DNS query/NXDOMAIN pair for `missing.example.com`, a TLS
+//! 1.2/1.3 ClientHello with SNI + ALPN (JA3) over TCP/443, ICMP echo
+//! request/reply, an ICMP destination-unreachable (port unreachable), NTP
+//! request/response, and (every 10th cycle) a TCP RST.
 
 use sharkpipe_core::bytes::internet_checksum;
 use sharkpipe_core::pcap::write_pcapng;
@@ -152,6 +160,21 @@ fn icmp_echo(id: u16, seq: u16, request: bool) -> Vec<u8> {
     v
 }
 
+/// ICMP destination unreachable (type 3, code 3 = port unreachable) quoting
+/// the first 28 bytes (IPv4 header + 8 bytes) of the original datagram.
+fn icmp_port_unreachable(original: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.push(3); // destination unreachable
+    v.push(3); // port unreachable
+    v.extend_from_slice(&[0, 0]); // checksum
+    v.extend_from_slice(&[0, 0, 0, 0]); // unused
+    let quote = original.len().min(28);
+    v.extend_from_slice(&original[..quote]);
+    let csum = internet_checksum(&v);
+    v[2..4].copy_from_slice(&csum.to_be_bytes());
+    v
+}
+
 fn dns_name(name: &str) -> Vec<u8> {
     let mut v = Vec::new();
     for label in name.split('.') {
@@ -197,6 +220,22 @@ fn dns_response(id: u16, name: &str, a: [u8; 4], ttl: u32) -> Vec<u8> {
     v.extend_from_slice(&ttl.to_be_bytes());
     v.extend_from_slice(&4u16.to_be_bytes());
     v.extend_from_slice(&a);
+    v
+}
+
+/// DNS response with no answer records and a non-zero `rcode` (3 = NXDOMAIN,
+/// 2 = SERVFAIL).
+fn dns_error_response(id: u16, name: &str, rcode: u16) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&id.to_be_bytes());
+    v.extend_from_slice(&(0x8180u16 | (rcode & 0x000f)).to_be_bytes()); // QR|RD|RA|rcode
+    v.extend_from_slice(&1u16.to_be_bytes()); // qdcount
+    v.extend_from_slice(&0u16.to_be_bytes()); // ancount
+    v.extend_from_slice(&0u16.to_be_bytes());
+    v.extend_from_slice(&0u16.to_be_bytes());
+    v.extend_from_slice(&dns_name(name));
+    v.extend_from_slice(&1u16.to_be_bytes()); // A
+    v.extend_from_slice(&1u16.to_be_bytes()); // IN
     v
 }
 
@@ -327,8 +366,8 @@ fn dhcp_discover(mac: [u8; 6], hostname: &str) -> Vec<u8> {
     v
 }
 
-/// Frames emitted per cycle (including the average of the periodic RST).
-const FRAMES_PER_CYCLE: usize = 20;
+/// Average frames emitted per cycle (25, plus one periodic RST every 10th).
+const FRAMES_PER_CYCLE: usize = 25;
 
 /// Generate the deterministic fixture frames for `cycles` cycles.
 ///
@@ -406,11 +445,37 @@ pub fn generate(cycles: usize) -> Vec<RawFrame> {
             1,
         );
         ip_id = ip_id.wrapping_add(1);
-        let get = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nUser-Agent: sharkpipe-fixture/1.0\r\nAccept: */*\r\n\r\n";
+        // Cleartext HTTP/1.1 GET with Basic credentials (obviously fake:
+        // base64("demo:demo")) so `http_cleartext` and `http_basic_auth` fire.
+        let get = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nUser-Agent: sharkpipe-fixture/1.0\r\nAuthorization: Basic ZGVtbzpkZW1v\r\nAccept: */*\r\n\r\n";
         let get_seg = tcp(client_ip, server_ip, cport, 80, seq0 + 1, 9001, 0x18, 64240, get);
         b.push(
             eth(server_mac, client_mac, 0x0800, &ipv4(client_ip, server_ip, 6, &get_seg, ip_id)),
             2,
+        );
+        ip_id = ip_id.wrapping_add(1);
+        // Retransmitted copy of the GET (same seq, same bytes) -> tcp_retransmission.
+        let get_retrans = tcp(client_ip, server_ip, cport, 80, seq0 + 1, 9001, 0x18, 64240, get);
+        b.push(
+            eth(server_mac, client_mac, 0x0800, &ipv4(client_ip, server_ip, 6, &get_retrans, ip_id)),
+            40,
+        );
+        ip_id = ip_id.wrapping_add(1);
+        // Server ACK advertising a zero window -> tcp_zero_window.
+        let zw = tcp(
+            server_ip,
+            client_ip,
+            80,
+            cport,
+            9001,
+            seq0 + 1 + get.len() as u32,
+            0x10,
+            0,
+            &[],
+        );
+        b.push(
+            eth(client_mac, server_mac, 0x0800, &ipv4(server_ip, client_ip, 6, &zw, ip_id)),
+            1,
         );
         ip_id = ip_id.wrapping_add(1);
         let body = format!("<html><body>hello sharkpipe {}</body></html>", i);
@@ -465,6 +530,24 @@ pub fn generate(cycles: usize) -> Vec<RawFrame> {
         );
         ip_id = ip_id.wrapping_add(1);
 
+        // DNS query for a missing name + NXDOMAIN response -> dns_nxdomain.
+        let nxid = 0x2000 + i as u16;
+        let nxport = 52000 + (i as u16 % 1000);
+        let nxq = dns_query(nxid, "missing.example.com", 1);
+        let udp_nxq = udp(client_ip, dns_ip, nxport, 53, &nxq);
+        b.push(
+            eth(server_mac, client_mac, 0x0800, &ipv4(client_ip, dns_ip, 17, &udp_nxq, ip_id)),
+            3,
+        );
+        ip_id = ip_id.wrapping_add(1);
+        let nxr = dns_error_response(nxid, "missing.example.com", 3);
+        let udp_nxr = udp(dns_ip, client_ip, 53, nxport, &nxr);
+        b.push(
+            eth(client_mac, server_mac, 0x0800, &ipv4(dns_ip, client_ip, 17, &udp_nxr, ip_id)),
+            3,
+        );
+        ip_id = ip_id.wrapping_add(1);
+
         // TLS ClientHello over TCP 443
         let tport = 45000 + (i as u16 % 15000);
         let tseq = 5000u32.wrapping_add(i as u32 * 500);
@@ -509,6 +592,18 @@ pub fn generate(cycles: usize) -> Vec<RawFrame> {
         );
         ip_id = ip_id.wrapping_add(1);
 
+        // ICMP port unreachable quoting a UDP probe -> icmp_unreachable.
+        let probe_sport = 53000 + (i as u16 % 1000);
+        let probe_udp = udp(client_ip, server_ip, probe_sport, 33434, &[0xaa; 8]);
+        let probe_ip = ipv4(client_ip, server_ip, 17, &probe_udp, ip_id);
+        ip_id = ip_id.wrapping_add(1);
+        let unreach = icmp_port_unreachable(&probe_ip);
+        b.push(
+            eth(server_mac, client_mac, 0x0800, &ipv4(server_ip, client_ip, 1, &unreach, ip_id)),
+            1,
+        );
+        ip_id = ip_id.wrapping_add(1);
+
         // NTP request/response
         let ntp_req = ntp_packet(3, 0);
         let udp_req = udp(client_ip, server_ip, 123, 123, &ntp_req);
@@ -525,9 +620,9 @@ pub fn generate(cycles: usize) -> Vec<RawFrame> {
         );
         ip_id = ip_id.wrapping_add(1);
 
-        // occasional TCP RST to exercise findings
+        // occasional TCP RST|ACK to exercise findings
         if i % 10 == 0 {
-            let rst = tcp(client_ip, server_ip, cport, 80, seq0 + 100, 9001, 0x04, 0, &[]);
+            let rst = tcp(client_ip, server_ip, cport, 80, seq0 + 100, 9001, 0x14, 65535, &[]);
             b.push(
                 eth(server_mac, client_mac, 0x0800, &ipv4(client_ip, server_ip, 6, &rst, ip_id)),
                 1,
