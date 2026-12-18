@@ -1,6 +1,6 @@
 //! IPv4 dissection.
 
-use super::{data, icmp, tcp, udp, Ctx, PacketBuilder};
+use super::{data, frag, icmp, tcp, udp, Ctx, PacketBuilder};
 use crate::bytes::{internet_checksum, ipv4_str};
 use crate::flow::IpAddrKey;
 use crate::types::{FieldValue, Severity};
@@ -162,15 +162,42 @@ pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
     };
     let sub = &frame[..end];
 
-    // Fragmented packets are not reassembled in v1: show the header, leave payload as data.
+    // Fragmented packets: payload goes to `data` and is buffered for reassembly.
     if mf || frag_offset > 0 {
-        b.expert(
-            Severity::Note,
-            "Protocol",
-            "Fragmented IPv4 packet — payload not reassembled",
+        let off_bytes = frag_offset as usize;
+        let payload = &sub[transport_off..];
+        let note = format!(
+            "IPv4 fragment (offset {}, {} more)",
+            off_bytes,
+            if mf { 1 } else { 0 }
         );
         data::dissect(ctx, sub, transport_off, b);
-        b.set_info_if_empty("IPv4 (fragmented)");
+        b.expert(Severity::Note, "Protocol", &note);
+        // Cover trailing padding now so the non-reassembled layers tile 0..n.
+        if end < n {
+            data::dissect(ctx, frame, end, b);
+        }
+
+        let key = (src, dst, id, proto);
+        let mut buf = ctx.state.frag_v4.remove(&key).unwrap_or_default();
+        buf.insert(off_bytes, payload, mf, ctx.frame_number, Some(proto));
+        if buf.is_complete() {
+            let assembled = buf.assemble();
+            let frames = buf.frames.clone();
+            if !assembled.is_empty() {
+                frag::dissect_v4_payload(ctx, b, proto, &assembled, src, dst);
+                frag::guard_safety_net(b, n);
+            }
+            b.set_info_if_empty(note);
+            frag::note_fragments(
+                ctx,
+                &frames,
+                format!("IPv4 fragment reassembled in frame {}", ctx.frame_number),
+            );
+        } else {
+            ctx.state.frag_v4.insert(key, buf);
+            b.set_info_if_empty(note);
+        }
         return;
     }
 
@@ -192,6 +219,14 @@ pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
             IpAddrKey::V4(dst),
         ),
         1 => icmp::dissect(ctx, sub, transport_off, b),
+        50 => {
+            data::dissect(ctx, sub, transport_off, b);
+            b.expert(Severity::Note, "Protocol", "ESP encrypted, not dissected");
+        }
+        51 => {
+            data::dissect(ctx, sub, transport_off, b);
+            b.expert(Severity::Note, "Protocol", "IPv4 AH header not decoded");
+        }
         _ => data::dissect(ctx, sub, transport_off, b),
     }
     b.set_info_if_empty("IPv4");

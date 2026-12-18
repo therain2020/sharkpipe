@@ -1,0 +1,9 @@
+[package]
+name = "sharkpipe-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional tshark subprocess fallback for long-tail protocols in sharkpipe"
+
+[dependencies]
+sharkpipe-core = { path = "../sharkpipe-core" }

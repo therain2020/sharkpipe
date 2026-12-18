@@ -2,13 +2,16 @@
 resolver = "2"
 members = [
     "crates/sharkpipe-core",
+    "crates/sharkpipe-tlsdecrypt",
+    "crates/sharkpipe-bridge",
+    "crates/sharkpipe-live",
     "crates/sharkpipe-lang",
     "crates/sharkpipe-cli",
     "crates/sharkpipe-mcp",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "AI-native headless packet analyzer kernel — a pure-Rust subset rewrite of Wireshark"

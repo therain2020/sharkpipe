@@ -60,6 +60,7 @@ fn layer(protocol: &str, fields: Vec<Field>) -> Layer {
         name: protocol.to_string(),
         start: 0,
         end: 0,
+        reassembled: false,
         fields,
         expert: Vec::<ExpertInfo>::new(),
     }

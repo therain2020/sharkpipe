@@ -1,5 +1,6 @@
 use super::{data, Ctx, PacketBuilder};
 use crate::bytes::{be_u16, ipv4_str};
+use crate::stream::{ByteStream, StreamEvent};
 use crate::types::{FieldValue, Severity};
 use std::net::Ipv6Addr;
 
@@ -86,15 +87,49 @@ fn rcode_name(rcode: u16) -> &'static str {
     }
 }
 
-pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
-    let end = frame.len();
-    if off >= end || end - off < 12 {
-        data::dissect(ctx, frame, off, b);
-        return;
-    }
-    let msg = &frame[off..end];
+/// A single parsed DNS field, independent of the packet/stream representation.
+#[derive(Debug, Clone)]
+pub struct DnsField {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub value: FieldValue,
+    pub display: String,
+}
 
-    b.layer("dns", "Domain Name System", off, end);
+/// Result of parsing one DNS message (wire format, no TCP length prefix).
+#[derive(Debug, Clone, Default)]
+pub struct ParsedDns {
+    pub fields: Vec<DnsField>,
+    pub info: String,
+    pub malformed: bool,
+}
+
+impl ParsedDns {
+    fn field(
+        &mut self,
+        name: &'static str,
+        label: &'static str,
+        value: FieldValue,
+        display: impl Into<String>,
+    ) {
+        self.fields.push(DnsField {
+            name,
+            label,
+            value,
+            display: display.into(),
+        });
+    }
+}
+
+/// Parse a DNS message (without any transport framing). Shared by the
+/// per-frame UDP dissector and the DNS-over-TCP stream dissector.
+pub fn parse_message(msg: &[u8]) -> ParsedDns {
+    let mut out = ParsedDns::default();
+    if msg.len() < 12 {
+        out.info = "DNS".to_string();
+        out.malformed = true;
+        return out;
+    }
 
     let id = be_u16(&msg[0..2]).unwrap_or(0);
     let flags = be_u16(&msg[2..4]).unwrap_or(0);
@@ -107,22 +142,37 @@ pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
     let opcode = (flags >> 11) & 0xf;
     let rcode = flags & 0xf;
 
-    b.field("dns.id", "Transaction ID", FieldValue::U64(id as u64), format!("0x{:04x}", id));
-    b.field(
+    out.field(
+        "dns.id",
+        "Transaction ID",
+        FieldValue::U64(id as u64),
+        format!("0x{:04x}", id),
+    );
+    out.field(
         "dns.flags.response",
         "Response",
         FieldValue::Bool(qr == 1),
         if qr == 1 { "True" } else { "False" },
     );
-    b.field("dns.flags.opcode", "Opcode", FieldValue::U64(opcode as u64), opcode.to_string());
-    b.field("dns.flags.rcode", "Response code", FieldValue::U64(rcode as u64), rcode.to_string());
-    b.field(
+    out.field(
+        "dns.flags.opcode",
+        "Opcode",
+        FieldValue::U64(opcode as u64),
+        opcode.to_string(),
+    );
+    out.field(
+        "dns.flags.rcode",
+        "Response code",
+        FieldValue::U64(rcode as u64),
+        rcode.to_string(),
+    );
+    out.field(
         "dns.count.queries",
         "Queries",
         FieldValue::U64(qdcount as u64),
         qdcount.to_string(),
     );
-    b.field(
+    out.field(
         "dns.count.answers",
         "Answers",
         FieldValue::U64(ancount as u64),
@@ -135,7 +185,6 @@ pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
     let mut q_summary: Vec<String> = Vec::new();
 
     // Questions
-    let mut questions_parsed = 0usize;
     for _ in 0..qdcount.min(MAX_QUESTIONS) {
         let name = match parse_name(msg, pos) {
             Some((n, next)) => {
@@ -154,7 +203,10 @@ pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
                 break;
             }
         };
-        let qclass = match be_u16(msg.get(pos.checked_add(2).unwrap_or(0)..pos.checked_add(4).unwrap_or(0)).unwrap_or(&[])) {
+        let qclass = match be_u16(
+            msg.get(pos.checked_add(2).unwrap_or(0)..pos.checked_add(4).unwrap_or(0))
+                .unwrap_or(&[]),
+        ) {
             Some(v) => v,
             None => {
                 malformed = true;
@@ -168,18 +220,26 @@ pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
                 break;
             }
         };
-        b.field("dns.qry.name", "Name", FieldValue::Str(name.clone()), name.clone());
-        b.field("dns.qry.type", "Type", FieldValue::U64(qtype as u64), type_name(qtype));
-        b.field(
+        out.field(
+            "dns.qry.name",
+            "Name",
+            FieldValue::Str(name.clone()),
+            name.clone(),
+        );
+        out.field(
+            "dns.qry.type",
+            "Type",
+            FieldValue::U64(qtype as u64),
+            type_name(qtype),
+        );
+        out.field(
             "dns.qry.class",
             "Class",
             FieldValue::U64(qclass as u64),
             format!("0x{:04x}", qclass),
         );
         q_summary.push(format!("{} {}", type_name(qtype), name));
-        questions_parsed += 1;
     }
-    let _ = questions_parsed;
 
     // Answers
     let mut a_summary: Vec<String> = Vec::new();
@@ -214,7 +274,7 @@ pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
                 1 => {
                     if rdata.len() == 4 {
                         let s = ipv4_str(rdata);
-                        b.field("dns.a", "Address", FieldValue::Str(s.clone()), s.clone());
+                        out.field("dns.a", "Address", FieldValue::Str(s.clone()), s.clone());
                         a_summary.push(format!("A {}", s));
                     }
                 }
@@ -223,13 +283,23 @@ pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
                         let mut arr = [0u8; 16];
                         arr.copy_from_slice(rdata);
                         let s = Ipv6Addr::from(arr).to_string();
-                        b.field("dns.aaaa", "Address", FieldValue::Str(s.clone()), s.clone());
+                        out.field(
+                            "dns.aaaa",
+                            "Address",
+                            FieldValue::Str(s.clone()),
+                            s.clone(),
+                        );
                         a_summary.push(format!("AAAA {}", s));
                     }
                 }
                 5 => {
                     if let Some((name, _)) = parse_name(msg, rdata_off) {
-                        b.field("dns.cname", "CNAME", FieldValue::Str(name.clone()), name.clone());
+                        out.field(
+                            "dns.cname",
+                            "CNAME",
+                            FieldValue::Str(name.clone()),
+                            name.clone(),
+                        );
                         a_summary.push(format!("CNAME {}", name));
                     } else {
                         malformed = true;
@@ -238,7 +308,12 @@ pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
                 }
                 12 => {
                     if let Some((name, _)) = parse_name(msg, rdata_off) {
-                        b.field("dns.ptr.domain_name", "PTR", FieldValue::Str(name.clone()), name.clone());
+                        out.field(
+                            "dns.ptr.domain_name",
+                            "PTR",
+                            FieldValue::Str(name.clone()),
+                            name.clone(),
+                        );
                         a_summary.push(format!("PTR {}", name));
                     } else {
                         malformed = true;
@@ -249,10 +324,6 @@ pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
             }
             pos = rdata_end;
         }
-    }
-
-    if malformed {
-        b.expert(Severity::Note, "Malformed", "DNS message truncated/malformed");
     }
 
     // Info string
@@ -283,5 +354,84 @@ pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
         info.push(' ');
         info.push_str(rcode_name(rcode));
     }
-    b.set_info(info);
+
+    out.info = info;
+    out.malformed = malformed;
+    out
+}
+
+pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
+    let end = frame.len();
+    if off >= end || end - off < 12 {
+        data::dissect(ctx, frame, off, b);
+        return;
+    }
+    let msg = &frame[off..end];
+
+    b.layer("dns", "Domain Name System", off, end);
+    let parsed = parse_message(msg);
+    for f in parsed.fields {
+        b.field(f.name, f.label, f.value, f.display);
+    }
+    if parsed.malformed {
+        b.expert(Severity::Note, "Malformed", "DNS message truncated/malformed");
+    }
+    b.set_info(parsed.info);
+}
+
+// ---------- stream-level dissection (v0.2 M9b) ----------
+
+/// DNS over TCP: 2-byte big-endian length prefix framing over reassembled streams.
+pub fn dissect_tcp_stream(c2s: &ByteStream, s2c: &ByteStream, out: &mut Vec<StreamEvent>) {
+    dissect_dir(c2s, out);
+    dissect_dir(s2c, out);
+}
+
+fn emit_incomplete(stream: &ByteStream, out: &mut Vec<StreamEvent>) {
+    if stream.is_empty() {
+        return;
+    }
+    let Some(frame) = stream.completing_frame(stream.len()) else {
+        return;
+    };
+    let mut ev = StreamEvent::new(frame, "dns", "Domain Name System");
+    ev.expert(Severity::Note, "Malformed", "DNS/TCP message incomplete");
+    out.push(ev);
+}
+
+fn dissect_dir(stream: &ByteStream, out: &mut Vec<StreamEvent>) {
+    let bytes = &stream.bytes;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if pos + 2 > bytes.len() {
+            emit_incomplete(stream, out);
+            return;
+        }
+        let mlen = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        let msg_start = pos + 2;
+        let msg_end = match msg_start.checked_add(mlen) {
+            Some(e) => e,
+            None => {
+                emit_incomplete(stream, out);
+                return;
+            }
+        };
+        if msg_end > bytes.len() {
+            emit_incomplete(stream, out);
+            return;
+        }
+        if let Some(frame) = stream.completing_frame(msg_end) {
+            let parsed = parse_message(&bytes[msg_start..msg_end]);
+            let mut ev = StreamEvent::new(frame, "dns", "Domain Name System");
+            for f in parsed.fields {
+                ev.field(f.name, f.label, f.value, f.display);
+            }
+            if parsed.malformed {
+                ev.expert(Severity::Note, "Malformed", "DNS message truncated/malformed");
+            }
+            ev.set_info(parsed.info);
+            out.push(ev);
+        }
+        pos = msg_end;
+    }
 }

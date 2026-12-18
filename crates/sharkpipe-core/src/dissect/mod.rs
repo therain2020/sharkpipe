@@ -10,15 +10,20 @@ pub mod data;
 pub mod dhcp;
 pub mod dns;
 pub mod eth;
+pub mod frag;
 pub mod http;
+pub mod http2;
 pub mod icmp;
 pub mod ipv4;
 pub mod ipv6;
+pub mod mqtt;
 pub mod ntp;
+pub mod smtp;
 pub mod ssh;
 pub mod tcp;
 pub mod tls;
 pub mod udp;
+pub mod websocket;
 
 #[derive(Debug, Default)]
 pub struct DissectorState {
@@ -26,6 +31,34 @@ pub struct DissectorState {
     /// Stream-level buffers for TLS handshakes split over multiple TCP segments.
     /// Key: (tcp.stream, direction_is_b2a as u8)
     pub tls_buffers: HashMap<(u32, u8), Vec<u8>>,
+    /// Expert notes to attach to frames already dissected earlier in the
+    /// capture (e.g. fragment frames annotated once reassembly completes).
+    /// Applied by `Capture::from_raw_with_options` after the per-frame loop.
+    pub pending_notes: Vec<PendingNote>,
+    /// IPv4 fragment reassembly buffers: (src, dst, ip.id, proto).
+    pub frag_v4: HashMap<([u8; 4], [u8; 4], u16, u8), frag::FragBuf>,
+    /// IPv6 fragment reassembly buffers: (src, dst, fragment identification).
+    pub frag_v6: HashMap<([u8; 16], [u8; 16], u32), frag::FragBuf>,
+}
+
+/// An expert note queued for an earlier frame.
+#[derive(Debug, Clone)]
+pub struct PendingNote {
+    pub frame: u32,
+    pub severity: Severity,
+    pub group: String,
+    pub message: String,
+}
+
+impl PendingNote {
+    pub fn new(frame: u32, severity: Severity, group: &str, message: impl Into<String>) -> Self {
+        PendingNote {
+            frame,
+            severity,
+            group: group.to_string(),
+            message: message.into(),
+        }
+    }
 }
 
 pub struct Ctx<'a> {
@@ -40,6 +73,7 @@ pub struct PacketBuilder {
     pub expert: Vec<ExpertInfo>,
     pub info: String,
     pub top_protocol: String,
+    reassembled: bool,
 }
 
 impl PacketBuilder {
@@ -49,7 +83,13 @@ impl PacketBuilder {
             expert: Vec::new(),
             info: String::new(),
             top_protocol: String::new(),
+            reassembled: false,
         }
+    }
+
+    /// Newly pushed layers are marked `reassembled` (excluded from byte-range tiling).
+    pub fn set_reassembled(&mut self, v: bool) {
+        self.reassembled = v;
     }
 
     pub fn layer(&mut self, protocol: &str, name: &str, start: usize, end: usize) -> &mut Layer {
@@ -58,6 +98,7 @@ impl PacketBuilder {
             name: name.to_string(),
             start,
             end,
+            reassembled: self.reassembled,
             fields: Vec::new(),
             expert: Vec::new(),
         });
@@ -132,7 +173,13 @@ impl PacketBuilder {
                 protocol: "frame".to_string(),
             });
         }
-        let consumed = self.layers.last().map(|l| l.end).unwrap_or(0);
+        let consumed = self
+            .layers
+            .iter()
+            .rev()
+            .find(|l| !l.reassembled)
+            .map(|l| l.end)
+            .unwrap_or(0);
         let top_protocol = if self.top_protocol.is_empty() {
             "data".to_string()
         } else {

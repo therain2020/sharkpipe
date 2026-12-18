@@ -16,22 +16,27 @@ Wireshark is ~7M lines of C with 1,729 dissectors and a desktop GUI built for hu
                            findings · summary · export)
 ```
 
-## Status
+## Status (v0.2)
 
 | Area | State |
 |---|---|
 | pcap + pcapng read (LE/BE, ns timestamps, multi-section) / pcapng write | ✅ |
-| Ethernet, VLAN (stacked), ARP, IPv4, IPv6, TCP, UDP, ICMP, ICMPv6 | ✅ |
-| DNS/mDNS, DHCP, NTP, TLS records + ClientHello/ServerHello (SNI, ALPN, JA3), HTTP/1.x, SSH banner | ✅ |
+| Ethernet, VLAN (stacked), ARP, IPv4, IPv6 (+ extension header chain), TCP, UDP, ICMP, ICMPv6 | ✅ |
+| IPv4/IPv6 fragment reassembly (reassembled transport layer attached to completing frame) | ✅ |
+| DNS/mDNS (+ DNS over TCP), DHCP, NTP, TLS records + ClientHello/ServerHello (SNI, ALPN, JA3), HTTP/1.x (stream-level), SSH banner | ✅ |
+| HTTP/2 (frame layer + full HPACK incl. Huffman), WebSocket, MQTT 3.1.1, SMTP | ✅ |
+| TLS 1.2 AEAD / TLS 1.3 decryption from SSLKEYLOGFILE (`--keylog`, `open(keylog=...)`; crypto primitives implemented from scratch) | ✅ |
 | Flow table, TCP reassembly (retransmit/OOO/gaps), `follow` | ✅ |
 | Wireshark display-filter subset (`dfilter`) | ✅ |
 | Pipe DSL + GBNF grammar + Session + `tx` checkpoints | ✅ |
 | `DissectionInvariants` gate, deterministic findings, summary | ✅ |
 | Export: pcapng slice / stream text / JSON / CSV / findings | ✅ |
+| `tshark` bridge fallback (`open(tshark=true)`, opt-in) | ✅ |
+| Live capture via Npcap/wpcap.dll (`sharkpipe live`) | ✅ |
 | CLI `sharkpipe`, MCP `sharkpipe-mcp` (4 tools, schema ≤ 2800 chars) | ✅ |
-| **Not in v1 (by design):** GUI, 200+ wiretap formats, full dissector parity, Lua plugins, live capture, TLS decryption, IP fragmentation reassembly | ⏭ |
+| **Not yet:** GUI, 200+ wiretap formats, full dissector parity, Lua plugins, TLS 1.2 CBC suites, QUIC, SMB2 | ⏭ |
 
-Uncovered protocols fall through to a `data` layer with an expert note. A `tshark` bridge is a planned opt-in companion (not required by core).
+Uncovered protocols fall through to a `data` layer with an expert note; `open(path, tshark = true)` can annotate those frames using `tshark` when it is installed.
 
 ## Quickstart
 
@@ -57,6 +62,13 @@ open("demo.pcapng") | filter("tls.handshake.type == 1") | select(frame, ip.src, 
 # inspect the DSL / filter syntax / field catalog (progressive disclosure)
 target\release\sharkpipe.exe inspect dsl
 target\release\sharkpipe.exe inspect fields:tls
+
+# decrypt TLS 1.2 AEAD / 1.3 using an SSLKEYLOGFILE
+target\release\sharkpipe.exe --keylog keys.log summary demo.pcapng
+
+# live capture (requires Npcap; omit --iface to list devices)
+target\release\sharkpipe.exe live
+target\release\sharkpipe.exe live --iface 0 --count 100 --out live.pcapng --summary
 
 # run the MCP server (stdio)
 target\release\sharkpipe.exe mcp
@@ -94,7 +106,7 @@ stmt   := name( arg, ... )        # arg := value | key = value
 
 | Command | Meaning |
 |---|---|
-| `open(path, max_frames?)` | Read + dissect capture; resets selection |
+| `open(path, max_frames?, keylog?, tshark?)` | Read + dissect capture; resets selection. `keylog` = SSLKEYLOGFILE path (env fallback), `tshark=true` enables the tshark fallback for unknown protocols |
 | `summary()` | One-screen conclusion: frames, bytes, duration, top protocols, findings |
 | `protocols()` | Protocol hierarchy table |
 | `conversations(limit?)` | Flow list (stream, proto, client, server, packets, bytes, duration) |
@@ -137,7 +149,7 @@ Every dissection must satisfy `DissectionInvariants`:
 
 ## Findings (deterministic, frame-referenced)
 
-`tcp_retransmission`, `tcp_rst`, `dns_nxdomain`, `dns_servfail`, `tls_deprecated_version`, `tls_no_sni`, `http_cleartext`, `http_basic_auth`, `icmp_unreachable`, `checksum_bad`, `truncated_capture` — each carries severity, frames, and a one-line detail.
+`tcp_retransmission`, `tcp_rst`, `dns_nxdomain`, `dns_servfail`, `tls_deprecated_version`, `tls_no_sni`, `http_cleartext`, `http_basic_auth`, `smtp_cleartext`, `mqtt_cleartext`, `icmp_unreachable`, `checksum_bad`, `truncated_capture` — each carries severity, frames, and a one-line detail.
 
 ## Testing & benchmarks
 
@@ -149,17 +161,16 @@ cargo run --release --example gen_fixture -- bench\bench.pcapng 500
 Measure-Command { target\release\sharkpipe.exe summary bench\bench.pcapng }
 ```
 
-Test suites: dissector unit tests (synthetic frames, every path asserted against the invariants), flow/reassembly tests, dfilter tests, DSL/session tests, export roundtrips, CLI subprocess tests, MCP in-process + schema-budget tests.
+Test suites: dissector unit tests (synthetic frames, every path asserted against the invariants), flow/reassembly tests, fragment reassembly tests, TLS 1.2/1.3 end-to-end decryption tests, HTTP/2 (HPACK/Huffman RFC 7541 vectors), WebSocket/MQTT/SMTP/DNS-over-TCP stream tests, crypto primitive vector tests (FIPS 180-4 / RFC 4231 / RFC 5869 / RFC 8439 / NIST GCM / RFC 8448), dfilter tests, DSL/session tests, export roundtrips, CLI subprocess tests, MCP in-process + schema-budget tests, tshark bridge + live capture tests (skipped when tshark/Npcap is absent).
 
-Reference numbers on the development machine (release build, Windows 11): binary 1.8 MB; MCP tool schema 1813 chars; 10,050-frame synthetic capture (1.27 MB) summarized in ~0.7 s.
+Reference numbers on the development machine (release build, Windows 11): binary 2.1 MB; MCP tool schema 1813 chars; 10,050-frame synthetic capture (1.27 MB) summarized in ~0.9 s; 240 tests passing (2 ignored: live capture / real tshark runs).
 
 ## Deferred / roadmap
 
-- `sharkpipe-live` (opt-in crate): libpcap/Npcap capture, start/stop, analyze
-- `sharkpipe-bridge` (opt-in crate): tshark subprocess fallback for long-tail protocols
-- `sharkpipe-tlsdecrypt` (opt-in): SSLKEYLOGFILE decryption
 - `sharkpipe-wasm`: browser/node analysis
-- HTTP/2, QUIC, SMB2, more ASN.1-shaped protocols; IP fragment reassembly
+- QUIC, SMB2, more ASN.1-shaped protocols; TLS 1.2 CBC suites
+- Live capture BPF capture filters (interface stub exists; currently unfiltered)
+- HTTP/2 header compression encoder for synthetic fixtures; gRPC decoding
 
 ## License
 

@@ -73,6 +73,15 @@ pub const IPV6_FIELDS: &[FieldDef] = &[
     f("ipv6.src", "str", "Source address"),
     f("ipv6.dst", "str", "Destination address"),
     f("ipv6.addr", "str", "Source or destination address"),
+    f("ipv6.frag.offset", "u64", "Fragment offset in bytes"),
+    f("ipv6.frag.more", "bool", "More fragments"),
+    f("ipv6.frag.id", "str", "Fragment identification (hex)"),
+];
+
+pub const IPV6_EXT_FIELDS: &[FieldDef] = &[
+    f("ipv6.exthdr.type", "u64", "Extension header type (next header value)"),
+    f("ipv6.exthdr.len", "u64", "Extension header length in bytes"),
+    f("ipv6.exthdr.nxt", "u64", "Next header"),
 ];
 
 pub const TCP_FIELDS: &[FieldDef] = &[
@@ -173,11 +182,14 @@ pub const TLS_FIELDS: &[FieldDef] = &[
     f("tls.record.length", "u64", "Record length"),
     f("tls.handshake.type", "u64", "Handshake message type"),
     f("tls.handshake.version", "str", "Handshake version (e.g. 0x0303)"),
+    f("tls.handshake.random", "str", "Client/server random (hex)"),
     f("tls.handshake.extensions_server_name", "str", "SNI server name"),
     f("tls.handshake.alpn.protocols", "str", "ALPN protocols, comma separated"),
     f("tls.handshake.supported_versions", "str", "Supported versions, comma separated"),
+    f("tls.handshake.ciphersuite", "str", "Cipher suite (hex, e.g. 0x1301)"),
     f("tls.handshake.ja3", "str", "JA3 fingerprint (md5 hex)"),
-    f("tls.app_data.len", "u64", "Encrypted application data length"),
+    f("tls.app_data.len", "u64", "Application data length"),
+    f("tls.decrypted", "bool", "Record was decrypted with the keylog"),
 ];
 
 pub const HTTP_FIELDS: &[FieldDef] = &[
@@ -192,6 +204,69 @@ pub const HTTP_FIELDS: &[FieldDef] = &[
     f("http.server", "str", "Server header"),
     f("http.content_type", "str", "Content-Type header"),
     f("http.authorization", "str", "Authorization header"),
+    f("http.upgrade", "str", "Upgrade header (e.g. websocket)"),
+];
+
+pub const HTTP2_FIELDS: &[FieldDef] = &[
+    f("http2.type", "u64", "Frame type"),
+    f("http2.flags", "str", "Frame flags (hex)"),
+    f("http2.streamid", "u64", "Stream id"),
+    f("http2.length", "u64", "Frame payload length"),
+    f("http2.headers.method", "str", ":method pseudo-header"),
+    f("http2.headers.path", "str", ":path pseudo-header"),
+    f("http2.headers.scheme", "str", ":scheme pseudo-header"),
+    f("http2.headers.authority", "str", ":authority pseudo-header"),
+    f("http2.headers.status", "str", ":status pseudo-header"),
+    f("http2.header.name", "str", "Header name"),
+    f("http2.header.value", "str", "Header value"),
+    f("http2.data.len", "u64", "DATA payload length"),
+    f("http2.settings.id", "u64", "Setting identifier"),
+    f("http2.settings.value", "u64", "Setting value"),
+];
+
+pub const WEBSOCKET_FIELDS: &[FieldDef] = &[
+    f("websocket.fin", "bool", "Final fragment of a message"),
+    f("websocket.opcode", "u64", "Frame opcode (0 cont, 1 text, 2 binary, 8 close, 9 ping, 10 pong)"),
+    f("websocket.mask", "bool", "Masked frame"),
+    f("websocket.payload_len", "u64", "Payload length"),
+    f("websocket.payload", "str", "Message payload (reassembled for fragmented messages)"),
+];
+
+pub const MQTT_FIELDS: &[FieldDef] = &[
+    f("mqtt.type", "u64", "Packet type (1 CONNECT .. 14 DISCONNECT)"),
+    f("mqtt.remaining_len", "u64", "Remaining length"),
+    f("mqtt.protocol", "str", "Protocol name (MQTT)"),
+    f("mqtt.protocol_version", "u64", "Protocol version (4 = 3.1.1)"),
+    f("mqtt.flags.clean_session", "bool", "Clean session"),
+    f("mqtt.keep_alive", "u64", "Keep alive seconds"),
+    f("mqtt.clientid", "str", "Client identifier"),
+    f("mqtt.connack.rc", "u64", "CONNACK return code"),
+    f("mqtt.publish.dup", "bool", "PUBLISH duplicate flag"),
+    f("mqtt.publish.qos", "u64", "PUBLISH QoS"),
+    f("mqtt.publish.retain", "bool", "PUBLISH retain flag"),
+    f("mqtt.topic", "str", "PUBLISH topic"),
+    f("mqtt.msgid", "u64", "Message id"),
+    f("mqtt.payload", "str", "PUBLISH payload"),
+    f("mqtt.payload.len", "u64", "PUBLISH payload length"),
+    f("mqtt.subscribe.topic", "str", "SUBSCRIBE topic filter"),
+    f("mqtt.subscribe.qos", "u64", "SUBSCRIBE requested QoS"),
+    f("mqtt.suback.rc", "u64", "SUBACK return code"),
+];
+
+pub const SMTP_FIELDS: &[FieldDef] = &[
+    f("smtp.request.command", "str", "Command verb"),
+    f("smtp.req.arg", "str", "Command argument"),
+    f("smtp.response.code", "u64", "Response code"),
+    f("smtp.response.parameter", "str", "Response text"),
+    f("smtp.from", "str", "MAIL FROM / From header address"),
+    f("smtp.to", "str", "RCPT TO / To header address"),
+    f("smtp.subject", "str", "Subject header"),
+    f("smtp.data.len", "u64", "DATA content length"),
+];
+
+pub const TSHARK_FIELDS: &[FieldDef] = &[
+    f("tshark.protocol", "str", "Wireshark Protocol column"),
+    f("tshark.info", "str", "Wireshark Info column"),
 ];
 
 pub const SSH_FIELDS: &[FieldDef] = &[
@@ -212,6 +287,7 @@ pub const PROTOCOLS: &[ProtocolDef] = &[
     ProtocolDef { abbrev: "arp", name: "Address Resolution Protocol", fields: ARP_FIELDS },
     ProtocolDef { abbrev: "ip", name: "Internet Protocol Version 4", fields: IP_FIELDS },
     ProtocolDef { abbrev: "ipv6", name: "Internet Protocol Version 6", fields: IPV6_FIELDS },
+    ProtocolDef { abbrev: "ipv6.ext", name: "IPv6 Extension Header", fields: IPV6_EXT_FIELDS },
     ProtocolDef { abbrev: "tcp", name: "Transmission Control Protocol", fields: TCP_FIELDS },
     ProtocolDef { abbrev: "udp", name: "User Datagram Protocol", fields: UDP_FIELDS },
     ProtocolDef { abbrev: "icmp", name: "Internet Control Message Protocol", fields: ICMP_FIELDS },
@@ -221,7 +297,12 @@ pub const PROTOCOLS: &[ProtocolDef] = &[
     ProtocolDef { abbrev: "ntp", name: "Network Time Protocol", fields: NTP_FIELDS },
     ProtocolDef { abbrev: "tls", name: "Transport Layer Security", fields: TLS_FIELDS },
     ProtocolDef { abbrev: "http", name: "Hypertext Transfer Protocol", fields: HTTP_FIELDS },
+    ProtocolDef { abbrev: "http2", name: "Hypertext Transfer Protocol Version 2", fields: HTTP2_FIELDS },
+    ProtocolDef { abbrev: "websocket", name: "WebSocket", fields: WEBSOCKET_FIELDS },
+    ProtocolDef { abbrev: "mqtt", name: "MQ Telemetry Transport", fields: MQTT_FIELDS },
+    ProtocolDef { abbrev: "smtp", name: "Simple Mail Transfer Protocol", fields: SMTP_FIELDS },
     ProtocolDef { abbrev: "ssh", name: "SSH Protocol", fields: SSH_FIELDS },
+    ProtocolDef { abbrev: "tshark", name: "tshark fallback", fields: TSHARK_FIELDS },
     ProtocolDef { abbrev: "data", name: "Data", fields: DATA_FIELDS },
 ];
 

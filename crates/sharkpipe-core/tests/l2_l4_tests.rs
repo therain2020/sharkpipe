@@ -50,7 +50,11 @@ fn assert_invariants(pkts: &[Packet], state: &DissectorState) {
     // Strict tiling of the protocol layers (the synthetic `frame` layer spans everything).
     for p in pkts {
         let mut pos = 0usize;
-        for l in p.layers.iter().filter(|l| l.protocol != "frame") {
+        for l in p
+            .layers
+            .iter()
+            .filter(|l| l.protocol != "frame" && !l.reassembled)
+        {
             assert_eq!(
                 l.start, pos,
                 "frame {}: layer {} starts at {} (expected {})",
@@ -548,36 +552,33 @@ fn ipv4_fragmented_payload_becomes_data() {
     // First fragment: MF set, offset 0.
     let first = eth(
         ETHERTYPE_IPV4,
-        &ipv4_full(sip, dip, 6, &frag_payload, 0x42, 0x2000, &[]),
+        &ipv4_full(sip, dip, 17, &frag_payload, 0x42, 0x2000, &[]),
     );
-    // Later fragment: offset 1 (8 bytes), MF clear.
+    // Later fragment: offset 1 (8 bytes), MF clear — completes the datagram.
     let later = eth(
         ETHERTYPE_IPV4,
-        &ipv4_full(sip, dip, 6, &frag_payload, 0x42, 0x0001, &[]),
+        &ipv4_full(sip, dip, 17, &frag_payload, 0x42, 0x0001, &[]),
     );
 
     let (pkts, _state) = run_frames(&[raw(1, first.clone()), raw(2, later.clone())]);
 
     let p = &pkts[0];
     assert!(p.has_protocol("ip"));
-    assert!(!p.has_protocol("tcp"));
+    assert!(!p.has_protocol("udp"));
     assert!(p.has_protocol("data"));
     assert!(bool_field(p, "ip.flags.mf"));
     assert!(!bool_field(p, "ip.flags.df"));
     assert_eq!(u64_field(p, "ip.frag_offset"), 0);
-    assert_eq!(protos(p), vec!["frame", "eth", "ip", "data"]);
     assert!(p
         .expert
         .iter()
-        .any(|e| e.message.contains("Fragmented IPv4") && e.severity == Severity::Note));
-    assert_eq!(p.layers.last().unwrap().end, first.len());
+        .any(|e| e.message.contains("IPv4 fragment") && e.severity == Severity::Note));
     assert_eq!(p.consumed, first.len());
 
     let p2 = &pkts[1];
     assert!(!bool_field(p2, "ip.flags.mf"));
     assert_eq!(u64_field(p2, "ip.frag_offset"), 8);
-    assert!(!p2.has_protocol("tcp"));
-    assert!(p2.has_protocol("data"));
+    assert!(p2.layers.iter().any(|l| l.protocol == "udp" && l.reassembled));
     assert_eq!(p2.consumed, later.len());
 }
 
@@ -825,7 +826,9 @@ fn tcp_out_of_order_detected() {
 }
 
 #[test]
-fn tcp_port_53_noted_not_dissected() {
+fn tcp_payload_is_data_in_frame_pass() {
+    // TCP application dissection happens in the stream post-pass (crate::stream),
+    // so the per-frame pass leaves TCP payload bytes in a `data` layer.
     let sip = [10, 0, 0, 1];
     let dip = [10, 0, 0, 2];
     let dns_payload = [
@@ -839,10 +842,6 @@ fn tcp_port_53_noted_not_dissected() {
     assert!(p.has_protocol("tcp"));
     assert!(!p.has_protocol("dns"));
     assert!(p.has_protocol("data"));
-    assert!(p
-        .expert
-        .iter()
-        .any(|e| e.message == "TCP DNS not dissected in v1" && e.severity == Severity::Note));
     assert_eq!(p.consumed, frame.len());
 }
 

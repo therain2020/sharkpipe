@@ -91,7 +91,11 @@ pub fn check_invariants(frames: &[Packet], flows: &FlowTable) -> InvariantReport
         let cap = p.meta.captured_len as usize;
         let mut pos = 0usize;
         let mut bad = false;
-        for l in p.layers.iter().filter(|l| l.protocol != "frame") {
+        for l in p
+            .layers
+            .iter()
+            .filter(|l| l.protocol != "frame" && !l.reassembled)
+        {
             if l.start != pos || l.end < l.start || l.end > cap {
                 bad_ranges.push(format!(
                     "frame {} layer {} range {}..{} (expected start {})",
@@ -122,7 +126,18 @@ pub fn check_invariants(frames: &[Packet], flows: &FlowTable) -> InvariantReport
         },
     ));
 
-    // 5. Reassembly coverage (informational; gaps do not fail the gate)
+    // 5. Reassembled layers (informational; excluded from byte-range tiling)
+    let reassembled: usize = frames
+        .iter()
+        .map(|p| p.layers.iter().filter(|l| l.reassembled).count())
+        .sum();
+    checks.push(check(
+        "reassembled_layers",
+        true,
+        format!("{reassembled} reassembled layers attached (informational)"),
+    ));
+
+    // 6. Reassembly coverage (informational; gaps do not fail the gate)
     let gaps = flows.total_gaps();
     checks.push(check(
         "reassembly_coverage",

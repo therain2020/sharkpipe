@@ -14,7 +14,7 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "eval",
-            "description": "Run a sharkpipe pipe script. Syntax: cmd() | cmd | ...; commands: open(path), summary(), protocols(), conversations(limit), filter(\"dfilter\"), select(fields..., limit), limit(n), show(frame), follow(stream, mode), findings(severity), annotate(frame, note), export(format, path). Example: open(\"a.pcapng\") | filter(\"tcp\") | select(frame, ip.src, tcp.port) | limit(20). Call inspect(\"dsl\") for docs. Returns concise text; failures start with \"error:\".",
+            "description": "Run a sharkpipe pipe script. Syntax: cmd() | cmd | ...; commands: open(path, keylog?, tshark?), summary(), protocols(), conversations(limit), filter(\"dfilter\"), select(fields..., limit), limit(n), show(frame), follow(stream, mode), findings(severity), annotate(frame, note), export(format, path). Example: open(\"a.pcapng\") | filter(\"tcp\") | select(frame, ip.src, tcp.port) | limit(20). Call inspect(\"dsl\") for docs. Returns concise text; failures start with \"error:\".",
             "inputSchema": {
                 "type": "object",
                 "properties": {

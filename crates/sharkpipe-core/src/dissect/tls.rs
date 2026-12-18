@@ -1,6 +1,8 @@
 use super::{data, Ctx, PacketBuilder};
+use crate::stream::{ByteStream, StreamEvent};
 use crate::types::{FieldValue, Severity};
 use md5::{Digest, Md5};
+use sharkpipe_tlsdecrypt::{AeadAlg, HashAlg};
 
 const MAX_RECORD_LEN: usize = 18432;
 
@@ -108,13 +110,23 @@ fn add_string_field(b: &mut PacketBuilder, name: &str, label: &str, value: Strin
     b.field(name, label, FieldValue::Str(value.clone()), value);
 }
 
-/// Parse a ClientHello body. Returns the info string candidate on success.
-fn parse_client_hello(body: &[u8], b: &mut PacketBuilder) -> Option<String> {
+struct ClientHelloInfo {
+    legacy_version: u16,
+    random: Vec<u8>,
+    sni: Option<String>,
+    alpn: Vec<String>,
+    supported_versions: Vec<u16>,
+    ciphers: Vec<u16>,
+    ja3: String,
+}
+
+fn parse_client_hello_info(body: &[u8]) -> Option<ClientHelloInfo> {
     // legacy_version(2) + random(32)
     if body.len() < 34 {
         return None;
     }
     let legacy_version = u16_at(body, 0)?;
+    let random = body[2..34].to_vec();
     let mut pos = 34usize;
 
     let sid_len = *body.get(pos)? as usize;
@@ -208,32 +220,6 @@ fn parse_client_hello(body: &[u8], b: &mut PacketBuilder) -> Option<String> {
         }
     }
 
-    add_string_field(b, "tls.handshake.version", "Version", hex_u16(legacy_version));
-
-    if let Some(ref s) = sni {
-        add_string_field(b, "tls.handshake.extensions_server_name", "Server Name", s.clone());
-    }
-    if !alpn.is_empty() {
-        add_string_field(
-            b,
-            "tls.handshake.alpn.protocols",
-            "ALPN protocols",
-            alpn.join(","),
-        );
-    }
-    if !supported_versions.is_empty() {
-        add_string_field(
-            b,
-            "tls.handshake.supported_versions",
-            "Supported versions",
-            supported_versions
-                .iter()
-                .map(|v| hex_u16(*v))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-    }
-
     // JA3
     let join_dec = |vals: &[u16]| -> String {
         vals.iter()
@@ -262,32 +248,82 @@ fn parse_client_hello(body: &[u8], b: &mut PacketBuilder) -> Option<String> {
         join_dec(&pf_f)
     );
     let ja3 = md5_hex(&ja3_str);
-    add_string_field(b, "tls.handshake.ja3", "JA3 Fingerprint", ja3);
 
-    Some(match sni {
+    Some(ClientHelloInfo {
+        legacy_version,
+        random,
+        sni,
+        alpn,
+        supported_versions,
+        ciphers,
+        ja3,
+    })
+}
+
+/// Parse a ClientHello body. Returns the info string candidate on success.
+fn parse_client_hello(body: &[u8], b: &mut PacketBuilder) -> Option<String> {
+    let info = parse_client_hello_info(body)?;
+    add_string_field(
+        b,
+        "tls.handshake.version",
+        "Version",
+        hex_u16(info.legacy_version),
+    );
+    if let Some(ref s) = info.sni {
+        add_string_field(b, "tls.handshake.extensions_server_name", "Server Name", s.clone());
+    }
+    if !info.alpn.is_empty() {
+        add_string_field(
+            b,
+            "tls.handshake.alpn.protocols",
+            "ALPN protocols",
+            info.alpn.join(","),
+        );
+    }
+    if !info.supported_versions.is_empty() {
+        add_string_field(
+            b,
+            "tls.handshake.supported_versions",
+            "Supported versions",
+            info.supported_versions
+                .iter()
+                .map(|v| hex_u16(*v))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    add_string_field(b, "tls.handshake.ja3", "JA3 Fingerprint", info.ja3);
+
+    Some(match info.sni {
         Some(s) => format!("Client Hello (SNI={})", s),
         None => "Client Hello".to_string(),
     })
 }
 
-/// Parse a ServerHello body. Returns true on success.
-fn parse_server_hello(body: &[u8], b: &mut PacketBuilder) -> bool {
+struct ServerHelloInfo {
+    random: Vec<u8>,
+    cipher_suite: u16,
+    chosen_version: u16,
+    sni: Option<String>,
+    alpn: Vec<String>,
+}
+
+fn parse_server_hello_info(body: &[u8]) -> Option<ServerHelloInfo> {
     // legacy_version(2) + random(32) + session_id_len(1)
     if body.len() < 35 {
-        return false;
+        return None;
     }
-    let legacy_version = match u16_at(body, 0) {
-        Some(v) => v,
-        None => return false,
-    };
+    let legacy_version = u16_at(body, 0)?;
+    let random = body[2..34].to_vec();
     let mut pos = 34usize;
     let sid_len = body[pos] as usize;
     pos += 1;
     if pos + sid_len + 3 > body.len() {
-        return false;
+        return None;
     }
     pos += sid_len;
     // cipher(2) + compression(1)
+    let cipher_suite = u16_at(body, pos)?;
     pos += 3;
 
     let mut version: Option<u16> = None;
@@ -332,17 +368,35 @@ fn parse_server_hello(body: &[u8], b: &mut PacketBuilder) -> bool {
         }
     }
 
-    let v = version.unwrap_or(legacy_version);
-    add_string_field(b, "tls.handshake.version", "Version", hex_u16(v));
-    if let Some(ref s) = sni {
+    Some(ServerHelloInfo {
+        random,
+        cipher_suite,
+        chosen_version: version.unwrap_or(legacy_version),
+        sni,
+        alpn,
+    })
+}
+
+/// Parse a ServerHello body. Returns true on success.
+fn parse_server_hello(body: &[u8], b: &mut PacketBuilder) -> bool {
+    let Some(info) = parse_server_hello_info(body) else {
+        return false;
+    };
+    add_string_field(
+        b,
+        "tls.handshake.version",
+        "Version",
+        hex_u16(info.chosen_version),
+    );
+    if let Some(ref s) = info.sni {
         add_string_field(b, "tls.handshake.extensions_server_name", "Server Name", s.clone());
     }
-    if !alpn.is_empty() {
+    if !info.alpn.is_empty() {
         add_string_field(
             b,
             "tls.handshake.alpn.protocols",
             "ALPN protocols",
-            alpn.join(","),
+            info.alpn.join(","),
         );
     }
     true
@@ -487,4 +541,780 @@ pub fn dissect(
     }
 
     b.set_info(info.map(|(_, s)| s).unwrap_or_else(|| "TLS".to_string()));
+}
+
+// ---------- stream-level dissection (v0.2 M8b) ----------
+
+pub struct TlsStreamOutcome {
+    pub events: Vec<crate::stream::StreamEvent>,
+    /// Decrypted application byte streams: (client→server, server→client).
+    pub plaintext: Option<(crate::stream::ByteStream, crate::stream::ByteStream)>,
+    pub alpn: Option<String>,
+}
+
+impl Default for TlsStreamOutcome {
+    fn default() -> Self {
+        TlsStreamOutcome {
+            events: Vec::new(),
+            plaintext: None,
+            alpn: None,
+        }
+    }
+}
+
+struct Rec<'a> {
+    ctype: u8,
+    version: u16,
+    length: usize,
+    payload: &'a [u8],
+    start: usize,
+    frame: u32,
+    ev: usize,
+}
+
+fn add_str_ev(ev: &mut StreamEvent, name: &str, label: &str, value: &str) {
+    ev.field(name, label, FieldValue::Str(value.to_string()), value.to_string());
+}
+
+fn parse_records<'a>(bs: &'a ByteStream, events: &mut Vec<StreamEvent>) -> Vec<Rec<'a>> {
+    let mut out = Vec::new();
+    let bytes = &bs.bytes;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if pos + 5 > bytes.len() {
+            let frame = bs.completing_frame(bytes.len()).unwrap_or(0);
+            let mut ev = StreamEvent::new(frame, "tls", "Transport Layer Security");
+            ev.expert(Severity::Note, "Protocol", "TLS record incomplete");
+            ev.set_info("TLS");
+            events.push(ev);
+            break;
+        }
+        let ctype = bytes[pos];
+        let version = u16::from_be_bytes([bytes[pos + 1], bytes[pos + 2]]);
+        let len = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]) as usize;
+        if !(20..=23).contains(&ctype) {
+            let frame = bs
+                .completing_frame(pos + 5)
+                .or_else(|| bs.frame_at(pos))
+                .unwrap_or(0);
+            let mut ev = StreamEvent::new(frame, "tls", "Transport Layer Security");
+            ev.expert(
+                Severity::Note,
+                "Malformed",
+                &format!("TLS record content type {} is not valid", ctype),
+            );
+            ev.set_info("TLS");
+            events.push(ev);
+            break;
+        }
+        if len > MAX_RECORD_LEN {
+            let frame = bs
+                .completing_frame(pos + 5)
+                .or_else(|| bs.frame_at(pos))
+                .unwrap_or(0);
+            let mut ev = StreamEvent::new(frame, "tls", "Transport Layer Security");
+            ev.expert(
+                Severity::Note,
+                "Malformed",
+                "TLS record length exceeds maximum (18432)",
+            );
+            ev.set_info("TLS");
+            events.push(ev);
+            break;
+        }
+        let mut ev = StreamEvent::new(0, "tls", "Transport Layer Security");
+        ev.field(
+            "tls.record.content_type",
+            "Content Type",
+            FieldValue::U64(ctype as u64),
+            content_type_name(ctype),
+        );
+        add_str_ev(&mut ev, "tls.record.version", "Version", &hex_u16(version));
+        ev.field(
+            "tls.record.length",
+            "Length",
+            FieldValue::U64(len as u64),
+            len.to_string(),
+        );
+        if pos + 5 + len > bytes.len() {
+            ev.frame = bs.completing_frame(bytes.len()).unwrap_or(0);
+            ev.expert(Severity::Note, "Protocol", "TLS record incomplete");
+            ev.set_info("TLS");
+            events.push(ev);
+            break;
+        }
+        let end = pos + 5 + len;
+        let frame = bs
+            .completing_frame(end)
+            .or_else(|| bs.frame_at(pos))
+            .unwrap_or(0);
+        ev.frame = frame;
+        ev.set_info(match ctype {
+            20 => "Change Cipher Spec",
+            21 => "Alert",
+            23 => "Application Data",
+            _ => "TLS",
+        });
+        let ev_idx = events.len();
+        events.push(ev);
+        out.push(Rec {
+            ctype,
+            version,
+            length: len,
+            payload: &bytes[pos + 5..end],
+            start: pos,
+            frame,
+            ev: ev_idx,
+        });
+        pos = end;
+    }
+    out
+}
+
+struct HsStream {
+    buf: Vec<u8>,
+    /// (hs_start, hs_end, stream offset of corresponding record payload start)
+    map: Vec<(usize, usize, usize)>,
+}
+
+impl HsStream {
+    fn new() -> Self {
+        HsStream {
+            buf: Vec::new(),
+            map: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, rec_payload_start: usize, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let s = self.buf.len();
+        self.buf.extend_from_slice(data);
+        self.map.push((s, self.buf.len(), rec_payload_start));
+    }
+
+    fn stream_offset(&self, hs_off: usize) -> Option<usize> {
+        for (s, e, so) in &self.map {
+            if hs_off >= *s && hs_off < *e {
+                return Some(so + (hs_off - *s));
+            }
+        }
+        None
+    }
+}
+
+/// Concatenate plaintext handshake record payloads (before any ChangeCipherSpec).
+fn collect_plain_handshake(recs: &[Rec]) -> HsStream {
+    let mut hs = HsStream::new();
+    for r in recs {
+        match r.ctype {
+            22 => hs.push(r.start + 5, r.payload),
+            20 => break,
+            _ => {}
+        }
+    }
+    hs
+}
+
+fn hs_frame(hs: &HsStream, bs: &ByteStream, hs_off: usize) -> u32 {
+    match hs.stream_offset(hs_off).and_then(|so| bs.frame_at(so)) {
+        Some(f) => f,
+        None => bs.completing_frame(bs.len()).unwrap_or(0),
+    }
+}
+
+struct PlainHsResult {
+    client_hello: Option<ClientHelloInfo>,
+    /// (info, stream offset after the ServerHello record end, completing frame)
+    server_hello: Option<(ServerHelloInfo, usize, u32)>,
+}
+
+fn emit_client_hello_fields(ev: &mut StreamEvent, info: &ClientHelloInfo) {
+    add_str_ev(
+        ev,
+        "tls.handshake.version",
+        "Version",
+        &hex_u16(info.legacy_version),
+    );
+    add_str_ev(
+        ev,
+        "tls.handshake.random",
+        "Random",
+        &crate::bytes::hex(&info.random),
+    );
+    if let Some(ref s) = info.sni {
+        add_str_ev(ev, "tls.handshake.extensions_server_name", "Server Name", s);
+    }
+    if !info.alpn.is_empty() {
+        add_str_ev(
+            ev,
+            "tls.handshake.alpn.protocols",
+            "ALPN protocols",
+            &info.alpn.join(","),
+        );
+    }
+    if !info.supported_versions.is_empty() {
+        let v = info
+            .supported_versions
+            .iter()
+            .map(|v| hex_u16(*v))
+            .collect::<Vec<_>>()
+            .join(",");
+        add_str_ev(ev, "tls.handshake.supported_versions", "Supported versions", &v);
+    }
+    for c in &info.ciphers {
+        let h = hex_u16(*c);
+        ev.field(
+            "tls.handshake.ciphersuite",
+            "Cipher Suite",
+            FieldValue::Str(h.clone()),
+            h,
+        );
+    }
+    add_str_ev(ev, "tls.handshake.ja3", "JA3 Fingerprint", &info.ja3);
+}
+
+fn emit_server_hello_fields(ev: &mut StreamEvent, info: &ServerHelloInfo) {
+    add_str_ev(
+        ev,
+        "tls.handshake.version",
+        "Version",
+        &hex_u16(info.chosen_version),
+    );
+    add_str_ev(
+        ev,
+        "tls.handshake.random",
+        "Random",
+        &crate::bytes::hex(&info.random),
+    );
+    let cs = hex_u16(info.cipher_suite);
+    ev.field(
+        "tls.handshake.ciphersuite",
+        "Cipher Suite",
+        FieldValue::Str(cs.clone()),
+        cs,
+    );
+    if let Some(ref s) = info.sni {
+        add_str_ev(ev, "tls.handshake.extensions_server_name", "Server Name", s);
+    }
+    if !info.alpn.is_empty() {
+        add_str_ev(
+            ev,
+            "tls.handshake.alpn.protocols",
+            "ALPN protocols",
+            &info.alpn.join(","),
+        );
+    }
+}
+
+fn parse_ext_block(body: &[u8]) -> Option<(Option<String>, Vec<String>)> {
+    let total = u16_at(body, 0)? as usize;
+    let end = (2 + total).min(body.len());
+    let mut pos = 2usize;
+    let mut sni = None;
+    let mut alpn = Vec::new();
+    while pos + 4 <= end {
+        let etype = u16_at(body, pos)?;
+        let elen = u16_at(body, pos + 2)? as usize;
+        pos += 4;
+        if pos + elen > end {
+            break;
+        }
+        let edata = &body[pos..pos + elen];
+        match etype {
+            0x0000 => {
+                if sni.is_none() {
+                    sni = parse_sni_list(edata);
+                }
+            }
+            0x0010 => alpn = parse_alpn_list(edata),
+            _ => {}
+        }
+        pos += elen;
+    }
+    Some((sni, alpn))
+}
+
+fn parse_plain_handshake(
+    hs: &HsStream,
+    bs: &ByteStream,
+    events: &mut Vec<StreamEvent>,
+) -> PlainHsResult {
+    let mut res = PlainHsResult {
+        client_hello: None,
+        server_hello: None,
+    };
+    let buf = &hs.buf;
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        if pos + 4 > buf.len() {
+            let frame = hs_frame(hs, bs, buf.len() - 1);
+            let mut ev = StreamEvent::new(frame, "tls", "Transport Layer Security");
+            ev.expert(Severity::Note, "Malformed", "TLS handshake message truncated");
+            ev.set_info("TLS");
+            events.push(ev);
+            break;
+        }
+        let htype = buf[pos];
+        let hlen = ((buf[pos + 1] as usize) << 16)
+            | ((buf[pos + 2] as usize) << 8)
+            | buf[pos + 3] as usize;
+        let body_start = pos + 4;
+        let Some(body_end) = body_start.checked_add(hlen) else {
+            break;
+        };
+        if body_end > buf.len() {
+            let frame = hs_frame(hs, bs, buf.len() - 1);
+            let mut ev = StreamEvent::new(frame, "tls", "Transport Layer Security");
+            ev.field(
+                "tls.handshake.type",
+                "Handshake Type",
+                FieldValue::U64(htype as u64),
+                handshake_type_name(htype),
+            );
+            ev.expert(Severity::Note, "Malformed", "TLS handshake message truncated");
+            ev.set_info(handshake_type_name(htype));
+            events.push(ev);
+            break;
+        }
+        let frame = hs_frame(hs, bs, body_end - 1);
+        let body = &buf[body_start..body_end];
+        let mut ev = StreamEvent::new(frame, "tls", "Transport Layer Security");
+        ev.field(
+            "tls.handshake.type",
+            "Handshake Type",
+            FieldValue::U64(htype as u64),
+            handshake_type_name(htype),
+        );
+        match htype {
+            1 => {
+                if let Some(info) = parse_client_hello_info(body) {
+                    emit_client_hello_fields(&mut ev, &info);
+                    ev.set_info(match &info.sni {
+                        Some(s) => format!("Client Hello (SNI={})", s),
+                        None => "Client Hello".to_string(),
+                    });
+                    if res.client_hello.is_none() {
+                        res.client_hello = Some(info);
+                    }
+                } else {
+                    ev.set_info("Client Hello");
+                }
+            }
+            2 => {
+                if let Some(info) = parse_server_hello_info(body) {
+                    emit_server_hello_fields(&mut ev, &info);
+                    ev.set_info("Server Hello");
+                    if res.server_hello.is_none() {
+                        let end_so = hs
+                            .stream_offset(body_end - 1)
+                            .map(|o| o + 1)
+                            .unwrap_or(0);
+                        res.server_hello = Some((info, end_so, frame));
+                    }
+                } else {
+                    ev.set_info("Server Hello");
+                }
+            }
+            _ => ev.set_info(handshake_type_name(htype)),
+        }
+        events.push(ev);
+        pos = body_end;
+    }
+    res
+}
+
+fn suite_spec(suite: u16) -> Option<(HashAlg, AeadAlg)> {
+    match suite {
+        0x1301 => Some((HashAlg::Sha256, AeadAlg::Aes128Gcm)),
+        0x1302 => Some((HashAlg::Sha384, AeadAlg::Aes256Gcm)),
+        0x1303 => Some((HashAlg::Sha256, AeadAlg::ChaCha20Poly1305)),
+        0x009C | 0xC02B | 0xC02F => Some((HashAlg::Sha256, AeadAlg::Aes128Gcm)),
+        0x009D | 0xC02C | 0xC030 => Some((HashAlg::Sha384, AeadAlg::Aes256Gcm)),
+        0xCCA8 | 0xCCA9 => Some((HashAlg::Sha256, AeadAlg::ChaCha20Poly1305)),
+        _ => None,
+    }
+}
+
+/// Parse handshake messages from a decrypted inner-handshake buffer, emitting
+/// `tls.handshake.type` fields on `ev`. Returns true if a Finished message was seen.
+fn parse_inner_hs(buf: &mut Vec<u8>, ev: &mut StreamEvent, alpn: &mut Option<String>) -> bool {
+    let mut finished = false;
+    let mut pos = 0usize;
+    while pos + 4 <= buf.len() {
+        let htype = buf[pos];
+        let hlen = ((buf[pos + 1] as usize) << 16)
+            | ((buf[pos + 2] as usize) << 8)
+            | buf[pos + 3] as usize;
+        let body_start = pos + 4;
+        let Some(body_end) = body_start.checked_add(hlen) else {
+            break;
+        };
+        if body_end > buf.len() {
+            break;
+        }
+        let body = &buf[body_start..body_end];
+        ev.field(
+            "tls.handshake.type",
+            "Handshake Type",
+            FieldValue::U64(htype as u64),
+            handshake_type_name(htype),
+        );
+        match htype {
+            8 => {
+                if let Some((sni, al)) = parse_ext_block(body) {
+                    if let Some(s) = sni {
+                        add_str_ev(ev, "tls.handshake.extensions_server_name", "Server Name", &s);
+                    }
+                    if !al.is_empty() {
+                        add_str_ev(
+                            ev,
+                            "tls.handshake.alpn.protocols",
+                            "ALPN protocols",
+                            &al.join(","),
+                        );
+                        if alpn.is_none() {
+                            *alpn = Some(al[0].clone());
+                        }
+                    }
+                }
+            }
+            20 => finished = true,
+            _ => {}
+        }
+        pos = body_end;
+    }
+    if pos > 0 {
+        buf.drain(..pos);
+    }
+    finished
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decrypt_tls13_dir(
+    recs: &[Rec],
+    start: usize,
+    hs_secret: Option<&[u8]>,
+    app_secret: Option<&[u8]>,
+    suite: u16,
+    events: &mut Vec<StreamEvent>,
+    plain: &mut ByteStream,
+    alpn: &mut Option<String>,
+) {
+    let (Some(hs_secret), Some(app_secret)) = (hs_secret, app_secret) else {
+        return;
+    };
+    let Some((hash, alg)) = suite_spec(suite) else {
+        return;
+    };
+    let hs_keys = sharkpipe_tlsdecrypt::tls13_key_iv(hash, hs_secret, alg.key_len());
+    let Some((hash2, alg2)) = suite_spec(suite) else {
+        return;
+    };
+    let app_keys = sharkpipe_tlsdecrypt::tls13_key_iv(hash2, app_secret, alg2.key_len());
+    let mut in_app = false;
+    let mut seq: u64 = 0;
+    let mut inner_hs: Vec<u8> = Vec::new();
+    for rec in recs {
+        if rec.start < start || rec.ctype != 23 {
+            continue;
+        }
+        let (key, iv) = if in_app {
+            (&app_keys.0, &app_keys.1)
+        } else {
+            (&hs_keys.0, &hs_keys.1)
+        };
+        let mut nonce = *iv;
+        let seq_be = seq.to_be_bytes();
+        for i in 0..8 {
+            nonce[4 + i] ^= seq_be[i];
+        }
+        let aad = [
+            rec.ctype,
+            (rec.version >> 8) as u8,
+            rec.version as u8,
+            (rec.length >> 8) as u8,
+            rec.length as u8,
+        ];
+        let Some((_, open_alg)) = suite_spec(suite) else {
+            return;
+        };
+        let opened = open_alg.open(key, &nonce, &aad, rec.payload);
+        seq += 1;
+        let Some(pt) = opened else {
+            events[rec.ev].expert(
+                Severity::Warn,
+                "Decryption",
+                "TLS record decryption failed",
+            );
+            continue;
+        };
+        let mut end = pt.len();
+        while end > 0 && pt[end - 1] == 0 {
+            end -= 1;
+        }
+        if end == 0 {
+            continue;
+        }
+        let inner = pt[end - 1];
+        let data = &pt[..end - 1];
+        events[rec.ev].field(
+            "tls.decrypted",
+            "Decrypted",
+            FieldValue::Bool(true),
+            "true",
+        );
+        match inner {
+            23 => {
+                events[rec.ev].field(
+                    "tls.app_data.len",
+                    "Application Data Length",
+                    FieldValue::U64(data.len() as u64),
+                    data.len().to_string(),
+                );
+                plain.push(rec.frame, data);
+            }
+            22 => {
+                inner_hs.extend_from_slice(data);
+                let saw_fin = parse_inner_hs(&mut inner_hs, &mut events[rec.ev], alpn);
+                if saw_fin {
+                    in_app = true;
+                    seq = 0;
+                }
+            }
+            21 => {
+                events[rec.ev].expert(Severity::Note, "Protocol", "TLS alert");
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decrypt_tls12_dir(
+    recs: &[Rec],
+    master_secret: &[u8],
+    client_random: &[u8],
+    server_random: &[u8],
+    suite: u16,
+    is_client: bool,
+    events: &mut Vec<StreamEvent>,
+    plain: &mut ByteStream,
+    alpn: &mut Option<String>,
+) {
+    let Some((hash, derive_alg)) = suite_spec(suite) else {
+        return;
+    };
+    let (key, iv) = sharkpipe_tlsdecrypt::derive_tls12_key_iv(
+        hash,
+        derive_alg,
+        master_secret,
+        client_random,
+        server_random,
+        is_client,
+    );
+    let mut ccs = false;
+    let mut seq: u64 = 0;
+    let mut inner_hs: Vec<u8> = Vec::new();
+    for rec in recs {
+        if !ccs {
+            if rec.ctype == 20 {
+                ccs = true;
+            }
+            continue;
+        }
+        if rec.ctype == 20 {
+            continue;
+        }
+        if !matches!(rec.ctype, 21 | 22 | 23) {
+            continue;
+        }
+        let payload = rec.payload;
+        if payload.len() < 16 {
+            events[rec.ev].expert(
+                Severity::Warn,
+                "Decryption",
+                "TLS record decryption failed",
+            );
+            seq += 1;
+            continue;
+        }
+        let (nonce, ct, pt_len) = if iv.len() == 4 {
+            if payload.len() < 8 + 16 {
+                events[rec.ev].expert(
+                    Severity::Warn,
+                    "Decryption",
+                    "TLS record decryption failed",
+                );
+                seq += 1;
+                continue;
+            }
+            let mut n = [0u8; 12];
+            n[..4].copy_from_slice(&iv[..4]);
+            n[4..].copy_from_slice(&payload[..8]);
+            (n, &payload[8..], payload.len() - 8 - 16)
+        } else if iv.len() == 12 {
+            let mut n = [0u8; 12];
+            n.copy_from_slice(&iv[..12]);
+            let seq_be = seq.to_be_bytes();
+            for i in 0..8 {
+                n[4 + i] ^= seq_be[i];
+            }
+            (n, payload, payload.len() - 16)
+        } else {
+            return;
+        };
+        let mut aad = Vec::with_capacity(13);
+        aad.extend_from_slice(&seq.to_be_bytes());
+        aad.push(rec.ctype);
+        aad.push((rec.version >> 8) as u8);
+        aad.push(rec.version as u8);
+        aad.extend_from_slice(&(pt_len as u16).to_be_bytes());
+        let Some((_, open_alg)) = suite_spec(suite) else {
+            return;
+        };
+        let opened = open_alg.open(&key, &nonce, &aad, ct);
+        seq += 1;
+        let Some(pt) = opened else {
+            events[rec.ev].expert(
+                Severity::Warn,
+                "Decryption",
+                "TLS record decryption failed",
+            );
+            continue;
+        };
+        events[rec.ev].field(
+            "tls.decrypted",
+            "Decrypted",
+            FieldValue::Bool(true),
+            "true",
+        );
+        match rec.ctype {
+            23 => {
+                events[rec.ev].field(
+                    "tls.app_data.len",
+                    "Application Data Length",
+                    FieldValue::U64(pt.len() as u64),
+                    pt.len().to_string(),
+                );
+                plain.push(rec.frame, &pt);
+            }
+            22 => {
+                inner_hs.extend_from_slice(&pt);
+                parse_inner_hs(&mut inner_hs, &mut events[rec.ev], alpn);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Stream-level TLS record/handshake dissection with optional keylog decryption.
+pub fn dissect_stream(
+    c2s: &ByteStream,
+    s2c: &ByteStream,
+    keylog: Option<&sharkpipe_tlsdecrypt::KeyLog>,
+    stream: u32,
+) -> TlsStreamOutcome {
+    let _ = stream;
+    let mut events: Vec<StreamEvent> = Vec::new();
+    let c2s_recs = parse_records(c2s, &mut events);
+    let s2c_recs = parse_records(s2c, &mut events);
+
+    let c2s_hs = collect_plain_handshake(&c2s_recs);
+    let s2c_hs = collect_plain_handshake(&s2c_recs);
+    let c_res = parse_plain_handshake(&c2s_hs, c2s, &mut events);
+    let s_res = parse_plain_handshake(&s2c_hs, s2c, &mut events);
+
+    let mut alpn: Option<String> = c_res
+        .client_hello
+        .as_ref()
+        .and_then(|ch| ch.alpn.first().cloned());
+    if let Some((sh, _, _)) = &s_res.server_hello {
+        if let Some(a) = sh.alpn.first() {
+            alpn = Some(a.clone());
+        }
+    }
+
+    let mut plaintext: Option<(ByteStream, ByteStream)> = None;
+    if let (Some(kl), Some(ch), Some((sh, sh_end, sh_frame))) =
+        (keylog, &c_res.client_hello, &s_res.server_hello)
+    {
+        if let Some(entry) = kl.get(&ch.random) {
+            let suite = sh.cipher_suite;
+            if suite_spec(suite).is_none() {
+                let mut ev = StreamEvent::new(*sh_frame, "tls", "Transport Layer Security");
+                ev.expert(
+                    Severity::Note,
+                    "Protocol",
+                    &format!(
+                        "TLS cipher suite {} not supported for decryption",
+                        hex_u16(suite)
+                    ),
+                );
+                ev.set_info("TLS");
+                events.push(ev);
+            } else if sh.chosen_version == 0x0304 {
+                let mut pc2s = ByteStream::new();
+                let mut ps2c = ByteStream::new();
+                decrypt_tls13_dir(
+                    &c2s_recs,
+                    *sh_end,
+                    entry.client_handshake_secret.as_deref(),
+                    entry.client_traffic_secret_0.as_deref(),
+                    suite,
+                    &mut events,
+                    &mut pc2s,
+                    &mut alpn,
+                );
+                decrypt_tls13_dir(
+                    &s2c_recs,
+                    *sh_end,
+                    entry.server_handshake_secret.as_deref(),
+                    entry.server_traffic_secret_0.as_deref(),
+                    suite,
+                    &mut events,
+                    &mut ps2c,
+                    &mut alpn,
+                );
+                if !pc2s.is_empty() || !ps2c.is_empty() {
+                    plaintext = Some((pc2s, ps2c));
+                }
+            } else if let Some(ms) = entry.master_secret.as_deref() {
+                let mut pc2s = ByteStream::new();
+                let mut ps2c = ByteStream::new();
+                decrypt_tls12_dir(
+                    &c2s_recs,
+                    ms,
+                    &ch.random,
+                    &sh.random,
+                    suite,
+                    true,
+                    &mut events,
+                    &mut pc2s,
+                    &mut alpn,
+                );
+                decrypt_tls12_dir(
+                    &s2c_recs,
+                    ms,
+                    &ch.random,
+                    &sh.random,
+                    suite,
+                    false,
+                    &mut events,
+                    &mut ps2c,
+                    &mut alpn,
+                );
+                if !pc2s.is_empty() || !ps2c.is_empty() {
+                    plaintext = Some((pc2s, ps2c));
+                }
+            }
+        }
+    }
+
+    TlsStreamOutcome {
+        events,
+        plaintext,
+        alpn,
+    }
 }

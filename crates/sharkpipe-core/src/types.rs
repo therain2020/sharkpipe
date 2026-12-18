@@ -89,6 +89,11 @@ pub struct Layer {
     pub start: usize,
     #[serde(skip)]
     pub end: usize,
+    /// Attached by the stream-level post-pass (or fragment reassembly); the
+    /// layer's fields were reconstructed from a reassembled stream and do not
+    /// correspond to contiguous bytes of this frame.
+    #[serde(skip)]
+    pub reassembled: bool,
     pub fields: Vec<Field>,
     pub expert: Vec<ExpertInfo>,
 }

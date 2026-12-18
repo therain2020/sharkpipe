@@ -3,10 +3,14 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use sharkpipe_lang::{Output, Session};
 use std::io::Read;
+use std::path::Path;
 
 #[derive(Parser)]
 #[command(name = "sharkpipe", version, about = "AI-native headless packet analyzer")]
 struct Cli {
+    /// SSLKEYLOGFILE used to decrypt TLS streams
+    #[arg(long = "keylog", global = true, value_name = "FILE")]
+    keylog: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -62,6 +66,24 @@ enum Command {
     },
     /// Run the MCP server over stdio
     Mcp,
+    /// List capture devices or capture live traffic to a pcapng file
+    Live {
+        /// Capture device name or index (omit to list devices)
+        #[arg(long)]
+        iface: Option<String>,
+        /// Stop after this many packets
+        #[arg(long)]
+        count: Option<u32>,
+        /// Stop after this many seconds
+        #[arg(long)]
+        seconds: Option<u64>,
+        /// Output pcapng path
+        #[arg(long, default_value = "live.pcapng")]
+        out: String,
+        /// Print a summary of the captured file
+        #[arg(long)]
+        summary: bool,
+    },
 }
 
 fn fail(msg: &str) -> ! {
@@ -106,6 +128,10 @@ fn escape_script_string(s: &str) -> String {
 
 fn main() {
     let cli = Cli::parse();
+    if let Some(keylog) = cli.keylog.as_deref() {
+        // Session::open reads SSLKEYLOGFILE as the default keylog source.
+        std::env::set_var("SSLKEYLOGFILE", keylog);
+    }
     match cli.command {
         Command::Eval {
             script,
@@ -174,6 +200,51 @@ fn main() {
         Command::Mcp => {
             if let Err(e) = sharkpipe_mcp::run_stdio() {
                 fail(&e.to_string());
+            }
+        }
+        Command::Live {
+            iface,
+            count,
+            seconds,
+            out,
+            summary,
+        } => {
+            let Some(iface) = iface else {
+                match sharkpipe_live::devices() {
+                    Ok(devs) => {
+                        for (i, d) in devs.iter().enumerate() {
+                            println!("{}: {}", i, d.name);
+                            if !d.description.is_empty() {
+                                println!("   {}", d.description);
+                            }
+                        }
+                    }
+                    Err(e) => fail(&e.to_string()),
+                }
+                return;
+            };
+            let device = match iface.parse::<usize>() {
+                Ok(idx) => match sharkpipe_live::devices() {
+                    Ok(devs) => devs
+                        .get(idx)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| fail(&format!("no device at index {}", idx))),
+                    Err(e) => fail(&e.to_string()),
+                },
+                Err(_) => iface,
+            };
+            match sharkpipe_live::capture_to_file(&device, Path::new(&out), count, seconds) {
+                Ok(stats) => {
+                    println!(
+                        "captured {} packets ({} bytes) -> {}",
+                        stats.packets, stats.bytes, out
+                    );
+                    if summary {
+                        let src = format!("open(\"{}\") | summary()", escape_script_string(&out));
+                        eval_script(&src, false, false);
+                    }
+                }
+                Err(e) => fail(&e.to_string()),
             }
         }
     }

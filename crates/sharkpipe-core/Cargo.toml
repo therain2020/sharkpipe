@@ -11,3 +11,4 @@ serde_json = { workspace = true }
 regex = { workspace = true }
 thiserror = { workspace = true }
 md-5 = { workspace = true }
+sharkpipe-tlsdecrypt = { path = "../sharkpipe-tlsdecrypt" }

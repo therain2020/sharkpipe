@@ -10,10 +10,11 @@ pub mod findings;
 pub mod flow;
 pub mod invariants;
 pub mod pcap;
+pub mod stream;
 pub mod summary;
 pub mod types;
 
-pub use capture::{Capture, CaptureError};
+pub use capture::{Capture, CaptureError, CaptureOptions};
 pub use filter::{CompiledFilter, FilterError};
 pub use flow::{Endpoint, Flow, FlowKey, FlowTable, FollowMode, FollowResult};
 pub use findings::Finding;

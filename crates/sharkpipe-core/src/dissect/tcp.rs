@@ -1,8 +1,12 @@
-//! TCP dissection (header, checksum verification, flow tracking, app dispatch).
+//! TCP dissection (header, checksum verification, flow tracking).
+//!
+//! Application-layer dissection happens in the stream post-pass (`crate::stream`),
+//! which reassembles both directions of the stream; payload bytes here fall into
+//! the `data` layer.
 
-use super::{data, http, ssh, tls, Ctx, PacketBuilder};
+use super::{data, Ctx, PacketBuilder};
 use crate::bytes::internet_checksum;
-use crate::flow::{Direction, Endpoint, IpAddrKey, TcpFlags};
+use crate::flow::{Endpoint, IpAddrKey, TcpFlags};
 use crate::types::{FieldValue, Severity};
 
 const TCP_MIN_HDR_LEN: usize = 20;
@@ -42,29 +46,6 @@ pub(crate) fn valid_transport_checksum(
     }
     buf.extend_from_slice(segment);
     internet_checksum(&buf) == 0
-}
-
-fn looks_like_tls(p: &[u8]) -> bool {
-    p.len() >= 5 && matches!(p[0], 0x14..=0x17) && p[1] == 0x03 && p[2] <= 0x04
-}
-
-fn looks_like_http(p: &[u8]) -> bool {
-    const METHODS: &[&[u8]] = &[
-        b"GET ",
-        b"POST ",
-        b"HEAD ",
-        b"PUT ",
-        b"DELETE ",
-        b"OPTIONS ",
-        b"PATCH ",
-        b"CONNECT ",
-        b"TRACE ",
-    ];
-    p.starts_with(b"HTTP/1.") || METHODS.iter().any(|m| p.starts_with(m))
-}
-
-fn looks_like_ssh(p: &[u8]) -> bool {
-    p.starts_with(b"SSH-")
 }
 
 pub fn dissect(
@@ -335,30 +316,6 @@ pub fn dissect(
         return;
     }
 
-    // Application dispatch: explicit ports first, then payload heuristics.
-    let is_port = |ports: &[u16]| ports.contains(&srcport) || ports.contains(&dstport);
-    let tls_port = is_port(&[443, 8443, 993, 995]);
-    let http_port = is_port(&[80, 8000, 8080, 8888]);
-    let ssh_port = is_port(&[22]);
-    let dns_port = is_port(&[53]);
-
-    if tls_port || looks_like_tls(payload) {
-        tls::dissect(
-            ctx,
-            frame,
-            payload_off,
-            b,
-            outcome.stream,
-            outcome.direction == Direction::B2A,
-        );
-    } else if http_port || looks_like_http(payload) {
-        http::dissect(ctx, frame, payload_off, b);
-    } else if ssh_port || looks_like_ssh(payload) {
-        ssh::dissect(ctx, frame, payload_off, b);
-    } else if dns_port {
-        b.expert(Severity::Note, "Protocol", "TCP DNS not dissected in v1");
-        data::dissect(ctx, frame, payload_off, b);
-    } else {
-        data::dissect(ctx, frame, payload_off, b);
-    }
+    // Application-layer dissection happens in the stream post-pass (`crate::stream`).
+    data::dissect(ctx, frame, payload_off, b);
 }

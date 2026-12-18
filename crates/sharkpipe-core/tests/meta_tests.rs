@@ -35,6 +35,7 @@ fn frame_layer(number: u32, captured_len: u32, protocols: &str) -> Layer {
         name: "Frame".to_string(),
         start: 0,
         end: captured_len as usize,
+        reassembled: false,
         fields: vec![
             field("frame.number", FieldValue::U64(number as u64)),
             field("frame.len", FieldValue::U64(captured_len as u64)),
@@ -74,6 +75,7 @@ fn pkt(
             name: proto.to_string(),
             start: pos,
             end,
+            reassembled: false,
             fields: fields.clone(),
             expert: Vec::new(),
         });
@@ -149,6 +151,7 @@ fn invariants_ok_for_well_formed_frames() {
             "bytes_accounted",
             "caplen_le_origlen",
             "layer_ranges_contiguous",
+            "reassembled_layers",
             "reassembly_coverage",
         ]
     );

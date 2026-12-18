@@ -172,6 +172,44 @@ pub fn detect_findings(frames: &[Packet], _flows: &FlowTable) -> Vec<Finding> {
         format!("{} HTTP frame(s)", ids.len()),
     );
 
+    // Cleartext SMTP (ports 25 / 587 with an smtp layer)
+    let ids: Vec<u32> = frames
+        .iter()
+        .filter(|p| {
+            p.has_protocol("smtp")
+                && (field_u64(p, "tcp.srcport").map(|v| v == 25 || v == 587).unwrap_or(false)
+                    || field_u64(p, "tcp.dstport").map(|v| v == 25 || v == 587).unwrap_or(false))
+        })
+        .map(|p| p.meta.number)
+        .collect();
+    push(
+        &mut out,
+        "info",
+        "smtp_cleartext",
+        "Cleartext SMTP traffic",
+        &ids,
+        format!("{} SMTP frame(s)", ids.len()),
+    );
+
+    // Cleartext MQTT (port 1883 with an mqtt layer)
+    let ids: Vec<u32> = frames
+        .iter()
+        .filter(|p| {
+            p.has_protocol("mqtt")
+                && (field_u64(p, "tcp.srcport") == Some(1883)
+                    || field_u64(p, "tcp.dstport") == Some(1883))
+        })
+        .map(|p| p.meta.number)
+        .collect();
+    push(
+        &mut out,
+        "info",
+        "mqtt_cleartext",
+        "Cleartext MQTT traffic",
+        &ids,
+        format!("{} MQTT frame(s)", ids.len()),
+    );
+
     // HTTP Basic auth
     let ids: Vec<u32> = frames
         .iter()

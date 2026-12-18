@@ -99,7 +99,7 @@ impl FlowKey {
 #[derive(Debug, Clone, Default)]
 pub struct DirBuffer {
     base_seq: Option<u32>,
-    segments: Vec<(u32, Vec<u8>)>,
+    segments: Vec<(u32, Vec<u8>, u32)>,
     highest_end: Option<u32>,
     pub retransmissions: u32,
     pub out_of_order: u32,
@@ -110,6 +110,11 @@ fn seq_lt(a: u32, b: u32) -> bool {
 }
 
 impl DirBuffer {
+    /// Push a TCP payload segment (no frame attribution).
+    pub fn push(&mut self, seq: u32, payload: &[u8]) -> (bool, bool) {
+        self.push_frame(seq, payload, 0)
+    }
+
     /// Push a TCP payload segment. Returns (retransmission, out_of_order).
     ///
     /// - `retransmission`: the segment overlaps byte range already seen
@@ -121,7 +126,7 @@ impl DirBuffer {
     ///
     /// All sequence math uses wrapping arithmetic so streams crossing
     /// `u32::MAX` compare correctly.
-    pub fn push(&mut self, seq: u32, payload: &[u8]) -> (bool, bool) {
+    pub fn push_frame(&mut self, seq: u32, payload: &[u8], frame: u32) -> (bool, bool) {
         if payload.is_empty() {
             return (false, false);
         }
@@ -136,7 +141,7 @@ impl DirBuffer {
                 // (a segment landing inside a hole is not a retransmission).
                 let overlaps = if seq_lt(seq, he) && seq_lt(lowest, end) {
                     let base = self.base_seq.unwrap_or(seq);
-                    self.segments.iter().any(|(rel, data)| {
+                    self.segments.iter().any(|(rel, data, _)| {
                         let s = base.wrapping_add(*rel);
                         let e = s.wrapping_add(data.len() as u32);
                         seq_lt(seq, e) && seq_lt(s, end)
@@ -164,7 +169,7 @@ impl DirBuffer {
             Some(b) => {
                 if seq_lt(seq, b) {
                     let shift = b.wrapping_sub(seq);
-                    for (rel, _) in self.segments.iter_mut() {
+                    for (rel, _, _) in self.segments.iter_mut() {
                         *rel = rel.wrapping_add(shift);
                     }
                     self.base_seq = Some(seq);
@@ -179,17 +184,17 @@ impl DirBuffer {
             }
         };
         let rel = seq.wrapping_sub(base);
-        self.segments.push((rel, payload.to_vec()));
+        self.segments.push((rel, payload.to_vec(), frame));
         (retrans, ooo)
     }
 
     /// Reassemble the payload stream. Returns (bytes, gaps) where gaps are
     /// (start, end) offsets in the virtual stream coordinate space.
     pub fn reassemble(&self) -> (Vec<u8>, Vec<(usize, usize)>) {
-        let mut segs: Vec<(u32, &[u8])> = self
+        let mut segs: Vec<(u32, &[u8], u32)> = self
             .segments
             .iter()
-            .map(|(r, d)| (*r, d.as_slice()))
+            .map(|(r, d, f)| (*r, d.as_slice(), *f))
             .collect();
         // Stable sort by stream offset only: segments starting at the same
         // offset keep arrival order, so the first-seen bytes win on overlap.
@@ -197,7 +202,7 @@ impl DirBuffer {
         let mut out: Vec<u8> = Vec::new();
         let mut gaps: Vec<(usize, usize)> = Vec::new();
         let mut pos: usize = 0;
-        for (rel, data) in segs {
+        for (rel, data, _) in segs {
             let start = rel as usize;
             if start > pos {
                 gaps.push((pos, start));
@@ -212,6 +217,33 @@ impl DirBuffer {
             pos = end;
         }
         (out, gaps)
+    }
+
+    /// Reassembled byte stream with per-frame attribution (gaps are skipped,
+    /// same byte ordering and overlap policy as `reassemble`).
+    pub fn byte_stream(&self) -> crate::stream::ByteStream {
+        let mut segs: Vec<(u32, &[u8], u32)> = self
+            .segments
+            .iter()
+            .map(|(r, d, f)| (*r, d.as_slice(), *f))
+            .collect();
+        segs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut bs = crate::stream::ByteStream::new();
+        let mut pos: usize = 0;
+        for (rel, data, frame) in segs {
+            let start = rel as usize;
+            if start > pos {
+                pos = start;
+            }
+            let end = start + data.len();
+            if end <= pos {
+                continue;
+            }
+            let skip = pos.saturating_sub(start).min(data.len());
+            bs.push(frame, &data[skip..]);
+            pos = end;
+        }
+        bs
     }
 
     pub fn has_data(&self) -> bool {
@@ -468,7 +500,7 @@ impl FlowTable {
                 Direction::A2B => &mut tcp.a2b,
                 Direction::B2A => &mut tcp.b2a,
             };
-            let (r, o) = buf.push(seq, payload);
+            let (r, o) = buf.push_frame(seq, payload, frame);
             retransmission = r;
             out_of_order = o;
         }

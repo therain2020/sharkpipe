@@ -4,8 +4,9 @@ use crate::parse::{parse_script, Arg, Stmt, Value};
 use crate::{inspect, LangError, Output};
 use serde_json::{json, Value as JsonValue};
 use sharkpipe_core::export::{export, ExportFormat, ExportRequest};
-use sharkpipe_core::{Capture, CompiledFilter, FollowMode, Packet};
+use sharkpipe_core::{Capture, CaptureOptions, CompiledFilter, FollowMode, Packet};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 
 const UNDO_CAP: usize = 32;
@@ -91,6 +92,16 @@ fn value_to_string(v: &Value) -> Result<String, String> {
         Value::Float(f) => Ok(f.to_string()),
         Value::Bool(b) => Ok(b.to_string()),
         Value::List(_) => Err("expected a string value, got a list".to_string()),
+    }
+}
+
+fn value_to_bool(v: &Value) -> Result<bool, String> {
+    match v {
+        Value::Bool(b) => Ok(*b),
+        Value::Int(i) => Ok(*i != 0),
+        Value::Ident(s) if s == "true" => Ok(true),
+        Value::Ident(s) if s == "false" => Ok(false),
+        other => Err(format!("expected a boolean, got {}", describe_value(other))),
     }
 }
 
@@ -336,15 +347,56 @@ impl Session {
             }
             None => None,
         };
-        let cap = Capture::from_file(&path).map_err(|e| format!("open failed: {}", e))?;
+        let keylog_path = match args.get("keylog", 2) {
+            Some(v) => Some(value_to_string(v)?),
+            None => std::env::var("SSLKEYLOGFILE").ok(),
+        };
+        let keylog = match keylog_path {
+            Some(kp) if !kp.is_empty() => {
+                // Explicit keylog path must be readable; the SSLKEYLOGFILE env
+                // fallback silently ignores a missing file.
+                match std::fs::read_to_string(&kp) {
+                    Ok(content) => Some(content),
+                    Err(e) if args.get("keylog", 2).is_some() => {
+                        return Err(format!("keylog '{}': {}", kp, e));
+                    }
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+        let use_tshark = match args.get("tshark", 3) {
+            Some(v) => value_to_bool(v)?,
+            None => false,
+        };
+        let options = CaptureOptions { keylog };
+        let mut cap =
+            Capture::from_file_with_options(&path, &options).map_err(|e| format!("open failed: {}", e))?;
         let cap = match max_frames {
             Some(n) if n < cap.raw.len() => {
                 let mut raw = cap.raw.clone();
                 raw.truncate(n);
-                Capture::from_raw(path.clone(), raw)
+                Capture::from_raw_with_options(path.clone(), raw, &options)
             }
             _ => cap,
         };
+        let mut cap = cap;
+        let mut bridge_note: Option<String> = None;
+        if use_tshark {
+            match sharkpipe_bridge::probe() {
+                sharkpipe_bridge::BridgeStatus::Unavailable => {
+                    bridge_note = Some("tshark not available; fallback skipped".to_string());
+                }
+                sharkpipe_bridge::BridgeStatus::Available { .. } => {
+                    let report = sharkpipe_bridge::fallback_dissect(&mut cap.frames, Path::new(&path));
+                    cap.recompute_derived();
+                    bridge_note = Some(format!(
+                        "tshark bridge: annotated {} frames",
+                        report.frames_annotated
+                    ));
+                }
+            }
+        }
         self.push_undo();
         self.selection = None;
         self.annotations.clear();
@@ -354,6 +406,10 @@ impl Session {
             let cap_ref = &cap;
             content = open_text(cap_ref, &path);
         }
+        let content = match bridge_note {
+            Some(note) => format!("{}\n{}", content, note),
+            None => content,
+        };
         let arc = Arc::new(cap);
         self.capture = Some(arc.clone());
         if strict && !invariants_ok {

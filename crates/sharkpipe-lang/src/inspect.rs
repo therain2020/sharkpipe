@@ -44,7 +44,7 @@ fn dsl_text() -> String {
 Grammar: script := stmt (sep stmt)* ; stmt := IDENT "(" args? ")" ; args := arg ("," arg)* ","? ; arg := IDENT "=" value | value ; value := STRING | NUMBER | BOOL | dotted-IDENT | [values] | -NUMBER ; STRING := "..." or '...' (escapes \\ \" \' \n \t \r \xNN)
 
 Commands:
-  open(path, max_frames?)                          load pcap/pcapng; resets filter/annotations; strict=true enforces invariants
+  open(path, max_frames?, keylog?, tshark?)        load pcap/pcapng; resets filter/annotations; keylog=SSLKEYLOGFILE path (env SSLKEYLOGFILE fallback); tshark=true uses tshark fallback for unknown protocols; strict=true enforces invariants
   summary()                                        frames, bytes, duration, protocols, streams, findings count
   protocols()                                      protocol layer table: name frames bytes pct%
   conversations(limit=20)                          flows: stream proto client -> server packets bytes duration

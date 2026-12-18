@@ -4,10 +4,18 @@ use crate::findings::{detect_findings, Finding};
 use crate::flow::FlowTable;
 use crate::invariants::{check_invariants, InvariantReport};
 use crate::pcap::{read_frames, PcapError};
+use crate::stream::dissect_streams;
 use crate::summary::{summarize, Summary};
 use crate::types::{Packet, RawFrame};
+use sharkpipe_tlsdecrypt::KeyLog;
 use std::path::Path;
 use thiserror::Error;
+
+#[derive(Debug, Clone, Default)]
+pub struct CaptureOptions {
+    /// Contents of an SSLKEYLOGFILE used to decrypt TLS 1.2/1.3 streams.
+    pub keylog: Option<String>,
+}
 
 #[derive(Debug, Error)]
 pub enum CaptureError {
@@ -33,23 +41,68 @@ pub struct Capture {
 
 impl Capture {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Capture, CaptureError> {
+        Capture::from_file_with_options(path, &CaptureOptions::default())
+    }
+
+    pub fn from_file_with_options(
+        path: impl AsRef<Path>,
+        options: &CaptureOptions,
+    ) -> Result<Capture, CaptureError> {
         let path = path.as_ref();
         let bytes = std::fs::read(path)?;
-        Capture::from_bytes(&path.display().to_string(), &bytes)
+        Capture::from_bytes_with_options(&path.display().to_string(), &bytes, options)
     }
 
     pub fn from_bytes(source: &str, bytes: &[u8]) -> Result<Capture, CaptureError> {
+        Capture::from_bytes_with_options(source, bytes, &CaptureOptions::default())
+    }
+
+    pub fn from_bytes_with_options(
+        source: &str,
+        bytes: &[u8],
+        options: &CaptureOptions,
+    ) -> Result<Capture, CaptureError> {
         let raw = read_frames(bytes)?;
-        Ok(Capture::from_raw(source.to_string(), raw))
+        Ok(Capture::from_raw_with_options(
+            source.to_string(),
+            raw,
+            options,
+        ))
     }
 
     pub fn from_raw(source: String, raw: Vec<RawFrame>) -> Capture {
+        Capture::from_raw_with_options(source, raw, &CaptureOptions::default())
+    }
+
+    pub fn from_raw_with_options(
+        source: String,
+        raw: Vec<RawFrame>,
+        options: &CaptureOptions,
+    ) -> Capture {
         let mut state = DissectorState::default();
         let mut frames = Vec::with_capacity(raw.len());
         for r in &raw {
             frames.push(dissect_frame(&mut state, r));
         }
+        for note in state.pending_notes.drain(..) {
+            if note.frame == 0 {
+                continue;
+            }
+            if let Some(pkt) = frames.get_mut((note.frame - 1) as usize) {
+                pkt.expert.push(crate::types::ExpertInfo {
+                    severity: note.severity,
+                    group: note.group,
+                    message: note.message,
+                });
+            }
+        }
         let flows = state.flows;
+        let keylog = options
+            .keylog
+            .as_deref()
+            .map(KeyLog::parse)
+            .filter(|k| !k.is_empty());
+        dissect_streams(&mut frames, &flows, keylog.as_ref());
         let findings = detect_findings(&frames, &flows);
         let summary = summarize(&frames, &flows, &findings);
         let invariants = check_invariants(&frames, &flows);
@@ -62,6 +115,14 @@ impl Capture {
             summary,
             invariants,
         }
+    }
+
+    /// Recompute findings/summary/invariants after frames were modified in place
+    /// (e.g. by the tshark bridge fallback).
+    pub fn recompute_derived(&mut self) {
+        self.findings = detect_findings(&self.frames, &self.flows);
+        self.summary = summarize(&self.frames, &self.flows, &self.findings);
+        self.invariants = check_invariants(&self.frames, &self.flows);
     }
 
     /// Look up a frame by its 1-based frame number.

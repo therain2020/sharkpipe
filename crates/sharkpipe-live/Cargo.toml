@@ -1,0 +1,9 @@
+[package]
+name = "sharkpipe-live"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Live capture via wpcap.dll (Npcap) FFI for sharkpipe"
+
+[dependencies]
+sharkpipe-core = { path = "../sharkpipe-core" }
