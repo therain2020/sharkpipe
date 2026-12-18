@@ -1,6 +1,11 @@
 //! Generate a deterministic synthetic pcapng fixture for demos and benchmarks.
 //!
 //! Usage: cargo run --example gen_fixture -- [out.pcapng] [cycles]
+//!        cargo run --example gen_fixture -- [out.pcapng] --frames N
+//!
+//! Each cycle emits 20 frames (21 every 10th cycle with the extra TCP RST), so
+//! `--frames 100000` targets ~100k frames deterministically (~4976 cycles →
+//! 100,020 frames).
 
 use sharkpipe_core::bytes::internet_checksum;
 use sharkpipe_core::pcap::write_pcapng;
@@ -322,17 +327,13 @@ fn dhcp_discover(mac: [u8; 6], hostname: &str) -> Vec<u8> {
     v
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let out = args
-        .get(1)
-        .cloned()
-        .unwrap_or_else(|| "demo.pcapng".to_string());
-    let cycles: usize = args
-        .get(2)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(50);
+/// Frames emitted per cycle (including the average of the periodic RST).
+const FRAMES_PER_CYCLE: usize = 20;
 
+/// Generate the deterministic fixture frames for `cycles` cycles.
+///
+/// Reusable from tests (`#[path = ...] mod gen_fixture`) for benchmarks.
+pub fn generate(cycles: usize) -> Vec<RawFrame> {
     let client_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
     let server_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
     let client_ip = [192, 168, 1, 10];
@@ -535,12 +536,37 @@ fn main() {
         }
     }
 
-    let bytes = write_pcapng(&b.frames);
+    b.frames
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let out = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "demo.pcapng".to_string());
+    // `--frames N` targets ~N frames (cycles = ceil(N / 20)); otherwise the
+    // positional argument is a cycle count.
+    let cycles: usize = if args.get(2).map(|s| s.as_str()) == Some("--frames") {
+        let target: usize = args
+            .get(3)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(50 * FRAMES_PER_CYCLE);
+        target.div_ceil(FRAMES_PER_CYCLE).max(1)
+    } else {
+        args.get(2)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(50)
+    };
+
+    let frames = generate(cycles);
+    let bytes = write_pcapng(&frames);
     std::fs::write(&out, &bytes).expect("write fixture");
     println!(
-        "wrote {} frames ({} bytes) to {}",
-        b.frames.len(),
+        "wrote {} frames ({} bytes, {} cycles) to {}",
+        frames.len(),
         bytes.len(),
+        cycles,
         out
     );
 }

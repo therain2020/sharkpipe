@@ -18,6 +18,8 @@ const fn f(name: &'static str, kind: &'static str, desc: &'static str) -> FieldD
 pub const FRAME_FIELDS: &[FieldDef] = &[
     f("frame.number", "u64", "Frame number (1-based)"),
     f("frame.time_epoch", "str", "Timestamp as epoch seconds with nanoseconds"),
+    f("frame.time_relative", "f64", "Seconds since the first frame"),
+    f("frame.time_delta", "f64", "Seconds since the previous frame"),
     f("frame.len", "u64", "Original frame length on the wire"),
     f("frame.cap_len", "u64", "Captured frame length"),
     f("frame.protocols", "str", "Colon-separated protocol chain"),
@@ -29,6 +31,8 @@ pub const ETH_FIELDS: &[FieldDef] = &[
     f("eth.src", "str", "Source MAC"),
     f("eth.addr", "str", "Source or destination MAC"),
     f("eth.type", "str", "EtherType (hex, e.g. 0x0800)"),
+    f("eth.src.vendor", "str", "Vendor name resolved from source MAC OUI"),
+    f("eth.dst.vendor", "str", "Vendor name resolved from destination MAC OUI"),
 ];
 
 pub const VLAN_FIELDS: &[FieldDef] = &[
@@ -61,6 +65,10 @@ pub const IP_FIELDS: &[FieldDef] = &[
     f("ip.src", "str", "Source address"),
     f("ip.dst", "str", "Destination address"),
     f("ip.addr", "str", "Source or destination address"),
+    f("ip.src.resolved", "str", "Hostname resolved for source address"),
+    f("ip.dst.resolved", "str", "Hostname resolved for destination address"),
+    f("ip.src.scope", "str", "Address scope of source (private/loopback/link_local/multicast/broadcast/global/reserved)"),
+    f("ip.dst.scope", "str", "Address scope of destination"),
 ];
 
 pub const IPV6_FIELDS: &[FieldDef] = &[
@@ -76,6 +84,8 @@ pub const IPV6_FIELDS: &[FieldDef] = &[
     f("ipv6.frag.offset", "u64", "Fragment offset in bytes"),
     f("ipv6.frag.more", "bool", "More fragments"),
     f("ipv6.frag.id", "str", "Fragment identification (hex)"),
+    f("ipv6.src.scope", "str", "Address scope of source"),
+    f("ipv6.dst.scope", "str", "Address scope of destination"),
 ];
 
 pub const IPV6_EXT_FIELDS: &[FieldDef] = &[
@@ -106,7 +116,18 @@ pub const TCP_FIELDS: &[FieldDef] = &[
     f("tcp.len", "u64", "TCP payload length"),
     f("tcp.stream", "u64", "Stream index"),
     f("tcp.payload", "bytes", "TCP payload"),
+    f("tcp.srcport.service", "str", "Service name for source port"),
+    f("tcp.dstport.service", "str", "Service name for destination port"),
     f("tcp.analysis.retransmission", "bool", "Segment retransmission"),
+    f("tcp.analysis.fast_retransmission", "bool", "Fast retransmission"),
+    f("tcp.analysis.out_of_order", "bool", "Segment arrived out of order"),
+    f("tcp.analysis.duplicate_ack", "bool", "Duplicate acknowledgment"),
+    f("tcp.analysis.duplicate_ack_num", "u64", "Duplicate acknowledgment number"),
+    f("tcp.analysis.zero_window", "bool", "Zero window advertised"),
+    f("tcp.analysis.window_full", "bool", "Window full (sender filled receiver window)"),
+    f("tcp.analysis.lost_segment", "bool", "Sequence gap before this segment"),
+    f("tcp.analysis.keep_alive", "bool", "TCP keep-alive probe/ack"),
+    f("tcp.analysis.ack_rtt", "f64", "Time between segment and its acknowledgment (seconds)"),
 ];
 
 pub const UDP_FIELDS: &[FieldDef] = &[
@@ -117,6 +138,8 @@ pub const UDP_FIELDS: &[FieldDef] = &[
     f("udp.checksum", "str", "Checksum"),
     f("udp.checksum.status", "u64", "0 bad, 1 good, 2 unverified"),
     f("udp.stream", "u64", "Stream index"),
+    f("udp.srcport.service", "str", "Service name for source port"),
+    f("udp.dstport.service", "str", "Service name for destination port"),
 ];
 
 pub const ICMP_FIELDS: &[FieldDef] = &[
@@ -190,6 +213,11 @@ pub const TLS_FIELDS: &[FieldDef] = &[
     f("tls.handshake.ja3", "str", "JA3 fingerprint (md5 hex)"),
     f("tls.app_data.len", "u64", "Application data length"),
     f("tls.decrypted", "bool", "Record was decrypted with the keylog"),
+    f("tls.handshake.cert_subject", "str", "Certificate subject (CN)"),
+    f("tls.handshake.cert_san", "str", "Certificate subjectAltName DNS entries, comma separated"),
+    f("tls.handshake.cert_issuer", "str", "Certificate issuer"),
+    f("tls.handshake.cert_not_before", "str", "Certificate notBefore (ISO 8601)"),
+    f("tls.handshake.cert_not_after", "str", "Certificate notAfter (ISO 8601)"),
 ];
 
 pub const HTTP_FIELDS: &[FieldDef] = &[
@@ -280,6 +308,108 @@ pub const DATA_FIELDS: &[FieldDef] = &[
     f("data.data", "bytes", "Payload bytes"),
 ];
 
+pub const QUIC_FIELDS: &[FieldDef] = &[
+    f("quic.header.form", "u64", "Packet form: 0 short, 1 long"),
+    f("quic.version", "str", "QUIC version (hex, e.g. 0x00000001)"),
+    f("quic.long.packet_type", "u64", "Long header type: 0 Initial, 1 0-RTT, 2 Handshake, 3 Retry"),
+    f("quic.dcid", "str", "Destination connection ID (hex)"),
+    f("quic.scid", "str", "Source connection ID (hex)"),
+    f("quic.token_length", "u64", "Token length (Initial)"),
+    f("quic.packet_number", "u64", "Decoded packet number"),
+    f("quic.connection.number", "u64", "QUIC connection index"),
+    f("quic.frame.type", "u64", "QUIC frame type"),
+    f("quic.decrypted", "bool", "Packet was decrypted"),
+];
+
+pub const HTTP3_FIELDS: &[FieldDef] = &[
+    f("http3.frame_type", "u64", "HTTP/3 frame type"),
+    f("http3.frame_length", "u64", "HTTP/3 frame length"),
+];
+
+pub const SMB2_FIELDS: &[FieldDef] = &[
+    f("smb2.cmd", "u64", "SMB2 command"),
+    f("smb2.status", "str", "SMB2 status (hex)"),
+    f("smb2.flags.response", "bool", "True for response messages"),
+    f("smb2.message_id", "u64", "SMB2 message id"),
+    f("smb2.tid", "u64", "Tree id"),
+    f("smb2.session_id", "u64", "Session id"),
+    f("smb2.filename", "str", "SMB2 filename"),
+    f("smb2.dialect", "str", "SMB2 dialect"),
+];
+
+pub const PGSQL_FIELDS: &[FieldDef] = &[
+    f("pgsql.type", "str", "Message type character"),
+    f("pgsql.length", "u64", "Message length"),
+    f("pgsql.query", "str", "Simple query text"),
+    f("pgsql.user", "str", "Startup user"),
+    f("pgsql.database", "str", "Startup database"),
+];
+
+pub const MYSQL_FIELDS: &[FieldDef] = &[
+    f("mysql.packet_length", "u64", "Packet length"),
+    f("mysql.packet_number", "u64", "Packet sequence number"),
+    f("mysql.command", "u64", "Command code"),
+    f("mysql.query", "str", "SQL query text"),
+    f("mysql.user", "str", "Login user"),
+    f("mysql.db", "str", "Login database"),
+];
+
+pub const REDIS_FIELDS: &[FieldDef] = &[
+    f("redis.command", "str", "RESP command"),
+    f("redis.args", "str", "Command arguments, space separated"),
+    f("redis.db", "u64", "Selected database number"),
+    f("redis.error", "str", "RESP error message"),
+];
+
+pub const WIREGUARD_FIELDS: &[FieldDef] = &[
+    f("wireguard.type", "u64", "Message type: 1 Handshake Initiation, 2 Response, 3 Cookie, 4 Transport Data"),
+    f("wireguard.sender_index", "u64", "Sender index"),
+    f("wireguard.receiver_index", "u64", "Receiver index"),
+    f("wireguard.counter", "u64", "Transport packet counter"),
+];
+
+pub const DTLS_FIELDS: &[FieldDef] = &[
+    f("dtls.record.content_type", "u64", "DTLS record content type"),
+    f("dtls.record.version", "str", "DTLS record version"),
+    f("dtls.handshake.type", "u64", "DTLS handshake type"),
+    f("dtls.handshake.extensions_server_name", "str", "SNI server name"),
+    f("dtls.handshake.extensions_alpn_str", "str", "ALPN protocols"),
+    f("dtls.handshake.ja3", "str", "JA3 fingerprint (md5 hex)"),
+];
+
+pub const RADIUS_FIELDS: &[FieldDef] = &[
+    f("radius.code", "u64", "RADIUS packet code"),
+    f("radius.id", "u64", "RADIUS identifier"),
+    f("radius.length", "u64", "RADIUS length"),
+    f("radius.authenticator", "str", "RADIUS authenticator (hex)"),
+    f("radius.user_name", "str", "User-Name attribute"),
+    f("radius.called_station_id", "str", "Called-Station-Id attribute"),
+    f("radius.calling_station_id", "str", "Calling-Station-Id attribute"),
+    f("radius.nas_ip_address", "str", "NAS-IP-Address attribute"),
+    f("radius.avp.type", "u64", "Attribute type"),
+    f("radius.avp.value", "str", "Attribute value"),
+];
+
+pub const SNMP_FIELDS: &[FieldDef] = &[
+    f("snmp.version", "u64", "SNMP version"),
+    f("snmp.community", "str", "Community string"),
+    f("snmp.pdu_type", "u64", "PDU type"),
+    f("snmp.request_id", "u64", "Request id"),
+    f("snmp.name", "str", "Variable binding OID"),
+    f("snmp.value", "str", "Variable binding value"),
+    f("snmp.error_status", "u64", "Error status"),
+    f("snmp.error_index", "u64", "Error index"),
+];
+
+pub const GRPC_FIELDS: &[FieldDef] = &[
+    f("grpc.compressed_flag", "u64", "Compressed flag"),
+    f("grpc.message_length", "u64", "Message length"),
+    f("grpc.message", "str", "Decoded protobuf summary"),
+    f("grpc.proto_field_number", "u64", "Protobuf field number"),
+    f("grpc.proto_wire_type", "u64", "Protobuf wire type"),
+    f("grpc.proto_value", "str", "Protobuf field value"),
+];
+
 pub const PROTOCOLS: &[ProtocolDef] = &[
     ProtocolDef { abbrev: "frame", name: "Frame", fields: FRAME_FIELDS },
     ProtocolDef { abbrev: "eth", name: "Ethernet II", fields: ETH_FIELDS },
@@ -302,6 +432,17 @@ pub const PROTOCOLS: &[ProtocolDef] = &[
     ProtocolDef { abbrev: "mqtt", name: "MQ Telemetry Transport", fields: MQTT_FIELDS },
     ProtocolDef { abbrev: "smtp", name: "Simple Mail Transfer Protocol", fields: SMTP_FIELDS },
     ProtocolDef { abbrev: "ssh", name: "SSH Protocol", fields: SSH_FIELDS },
+    ProtocolDef { abbrev: "quic", name: "QUIC IETF", fields: QUIC_FIELDS },
+    ProtocolDef { abbrev: "http3", name: "Hypertext Transfer Protocol Version 3", fields: HTTP3_FIELDS },
+    ProtocolDef { abbrev: "smb2", name: "SMB2", fields: SMB2_FIELDS },
+    ProtocolDef { abbrev: "pgsql", name: "PostgreSQL", fields: PGSQL_FIELDS },
+    ProtocolDef { abbrev: "mysql", name: "MySQL Protocol", fields: MYSQL_FIELDS },
+    ProtocolDef { abbrev: "redis", name: "Redis RESP", fields: REDIS_FIELDS },
+    ProtocolDef { abbrev: "wireguard", name: "WireGuard", fields: WIREGUARD_FIELDS },
+    ProtocolDef { abbrev: "dtls", name: "Datagram Transport Layer Security", fields: DTLS_FIELDS },
+    ProtocolDef { abbrev: "radius", name: "RADIUS", fields: RADIUS_FIELDS },
+    ProtocolDef { abbrev: "snmp", name: "Simple Network Management Protocol", fields: SNMP_FIELDS },
+    ProtocolDef { abbrev: "grpc", name: "gRPC", fields: GRPC_FIELDS },
     ProtocolDef { abbrev: "tshark", name: "tshark fallback", fields: TSHARK_FIELDS },
     ProtocolDef { abbrev: "data", name: "Data", fields: DATA_FIELDS },
 ];

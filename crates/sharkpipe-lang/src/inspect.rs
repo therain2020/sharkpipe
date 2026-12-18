@@ -11,6 +11,10 @@ pub fn inspect(topic: Option<&str>) -> Result<String, LangError> {
         Some("filter-syntax") => Ok(filter_syntax_text()),
         Some("gbnf") => Ok(PIPE_DSL_GBNF.to_string()),
         Some("protocols") => Ok(protocols_text()),
+        Some("stats") => Ok(stats_text()),
+        Some("names") => Ok(names_text()),
+        Some("schema") => Ok(schema_text()),
+        Some("evidence") => Ok(evidence_text()),
         Some("output-schema") => Ok(output_schema_text()),
         Some("limits") => Ok(limits_text()),
         Some(t) => {
@@ -32,6 +36,10 @@ fn topics_text() -> String {
         "gbnf - GBNF grammar for constrained decoding",
         "fields:<proto> - field list for a protocol (e.g. fields:ip)",
         "protocol:<proto> - protocol summary and sample filters (e.g. protocol:tcp)",
+        "stats - flow/endpoint/timeline metrics (stats, endpoints, timeline)",
+        "names - name resolution fields (ip.*.resolved/scope, vendor, services, cert_*)",
+        "schema - JSON protocol schema format and define(schema=...)",
+        "evidence - show ranges/raw and findings evidence",
         "output-schema - shape of the Output JSON returned by eval",
         "limits - row, value and buffer limits",
         "protocols - all supported protocol abbreviations",
@@ -44,16 +52,20 @@ fn dsl_text() -> String {
 Grammar: script := stmt (sep stmt)* ; stmt := IDENT "(" args? ")" ; args := arg ("," arg)* ","? ; arg := IDENT "=" value | value ; value := STRING | NUMBER | BOOL | dotted-IDENT | [values] | -NUMBER ; STRING := "..." or '...' (escapes \\ \" \' \n \t \r \xNN)
 
 Commands:
-  open(path, max_frames?, keylog?, tshark?)        load pcap/pcapng; resets filter/annotations; keylog=SSLKEYLOGFILE path (env SSLKEYLOGFILE fallback); tshark=true uses tshark fallback for unknown protocols; strict=true enforces invariants
+  open(path, max_frames?, keylog?, tshark?, key?, resolve?, schema?)  load pcap/pcapng; resets filter/annotations; keylog=SSLKEYLOGFILE path (env SSLKEYLOGFILE fallback); key=RSA private key PEM path (or inline PEM) for RSA key exchange; resolve=true enables online PTR reverse DNS (non-deterministic, opt-in); schema=path to a protocol schema JSON (see inspect("schema")); tshark=true uses tshark fallback for unknown protocols; strict=true enforces invariants
   summary()                                        frames, bytes, duration, protocols, streams, findings count
   protocols()                                      protocol layer table: name frames bytes pct%
   conversations(limit=20)                          flows: stream proto client -> server packets bytes duration
+  stats(limit=20)                                  per-flow TCP metrics: packets bytes c2s/s2c retransmissions dup_acks zero_windows rtt_syn/rtt_avg (ms)
+  endpoints(limit=20)                              per-address:port stats: packets bytes tx rx
+  timeline(bucket=1.0, limit=50)                   frames/bytes per time bucket (bucket = seconds)
+  define(schema=<json or .json path>)              register a JSON protocol schema; re-dissects an open capture (see inspect("schema"))
   filter(expr)                                     apply dfilter (quoted string); sets frame selection
   select(fields..., limit=50)                      project fields over selection; pseudo-fields: frame, info
   limit(n)                                         cap selection to first n frames
-  show(frame)                                      full field tree of one frame
+  show(frame, ranges=false, raw=false, limit=256)  full field tree of one frame; ranges=true adds per-layer [start..end) byte ranges; raw=true adds hex+ASCII dump (limit = max bytes, <=1024)
   follow(stream, mode="ascii"|"hex"|"raw", limit=4096)  reassemble TCP/UDP stream content
-  findings(severity?, limit=50)                    deterministic findings (severity: medium, low, info)
+  findings(severity?, limit=50, evidence=false)    deterministic findings (severity: medium, low, info); evidence=true adds frame/layer byte range + hex snippet
   annotate(frame, note)                            attach a session note to a frame
   export(format, path, stream?, fields=[..], mode?, limit?)  format: pcapng|stream|json|csv|findings
   diff(path)                                       compare summary/findings with another capture
@@ -62,32 +74,148 @@ Args may be positional or named; named list syntax: fields=[frame, ip.src, info]
 Examples:
   open("cap.pcapng") | filter("tcp && tcp.dstport == 80") | select(frame, ip.src, ip.dst, info, limit=20)
   open(path="cap.pcapng"); conversations(limit=10) | follow(stream=0, mode="hex")
-  open("cap.pcapng") | filter("tcp.flags.rst == 1") | show(frame=3)"##;
+  open("cap.pcapng") | filter("tcp.flags.rst == 1") | show(frame=3, ranges=true, raw=true)
+  open("cap.pcapng") | stats(limit=5) | endpoints() | timeline(bucket=0.5)
+  open("cap.pcapng") | findings(evidence=true)
+  define(schema="myproto.json") | open("cap.pcapng") | filter("myproto.type == 1") | select(frame, myproto.type)"##;
     text.to_string()
 }
 
 fn filter_syntax_text() -> String {
     let text = r#"Display filter subset (Wireshark-like):
   expr := or ; or := and (("||" | "or") and)* ; and := unary (("&&" | "and") unary)*
-  unary := ("!" | "not") unary | primary ; primary := "(" expr ")" | field_name [op operand] | protocol_name
-  operand := literal | value_set ; value_set := "{" literal (","? literal)* "}"
-  op := "==" | "!=" | "<" | ">" | "<=" | ">=" | "contains" | "matches" | "~" | "in"
-  literal := NUMBER | STRING | IP | MAC | true | false
+  unary := ("!" | "not") unary | primary ; primary := "(" expr ")" | field_expr | protocol_name
+  field_expr := value [op operand] ; value := atom (bitop atom)* ; atom := field_name [slice] | func "(" value ")" | literal
+  slice := "[" INT "]" | "[" [INT] ":" [INT] "]" ; func := "len" | "upper" | "lower" ; bitop := "&" | "|" | "^"
+  operand := literal | value_set | field_name ; value_set := "{" item (","? item)* "}" ; item := literal [".." literal]
+  op := "==" | "!=" | "<" | ">" | "<=" | ">=" | "eq" | "ne" | "lt" | "gt" | "le" | "ge" | "contains" | "matches" | "~" | "in"
+  literal := NUMBER (dec or 0x hex) | STRING | IP | MAC | true | false
 Semantics:
   - bare protocol name (tcp, ip, tls, dns) matches frames containing that layer; bare field matches when present
+  - word ops are aliases: eq ==, ne !=, lt <, gt >, le <=, ge >=
   - multi-value fields: ==, contains, matches are true if ANY value matches; != requires the field present and NO value equal
   - missing field: comparisons are false (including !=)
-  - contains: substring (strings) / byte subsequence (bytes); matches or ~: whole-value anchored regex; in {a,b}: membership
+  - contains: substring (strings) / byte subsequence (bytes); matches or ~: regex over the value (non-anchored; case-insensitive by default, prefix (?-i) for case-sensitive); in {a,b}: membership; in {80..443}: inclusive range
+  - bitmask: field & 0x02 is truthy when nonzero; & ^ | bind tighter than comparisons ((tcp.flags & 0x12) == 0x12)
+  - slices: field[0] first value (or i-th char/byte of a single string/bytes value); field[1:3] slice; negative indices from the end
+  - strings support \n \t \r \0 \\ \" \' \xNN escapes (0x hex integer literals e.g. 0x0800)
+  - functions: len(x) chars/bytes, upper(x), lower(x)
+  - fields registered via define(schema=...) or open(schema=...) are accepted (compile_with_extra_fields)
   - IP/MAC literals are normalized before comparison
 Examples:
   frame.len > 100
-  ip.src == 10.0.0.1 && tcp.dstport == 80
+  ip.src == 10.0.0.1 && tcp.dstport eq 80
   http.request.uri contains "/index"
   dns.qry.name matches ".*\.example\.com"
-  tcp.flags.syn == 1 && !tcp.flags.ack
+  tcp.flags & 0x02 && !(tcp.flags & 0x10)
+  tcp.port in {80, 443, 8000..8100}
+  http.request.method[0] == "GET" && len(http.host) gt 3
+  lower(http.host) contains "example"
   frame.number in {1, 2, 5}
   !(arp || icmp)
 Field names: inspect("protocols") then inspect("fields:<proto>") (e.g. fields:ip, fields:tcp, fields:http)."#;
+    text.to_string()
+}
+
+fn stats_text() -> String {
+    let text = r#"Flow / endpoint / timeline statistics (deterministic, computed over the whole capture):
+  stats(limit=20)  -> data {rows:[FlowMetrics], total}
+    FlowMetrics: stream, proto (tcp|udp), client, server, packets, bytes, duration (s),
+      bytes_c2s, bytes_s2c, retransmissions (tcp.analysis.retransmission count),
+      dup_acks (tcp.analysis.duplicate_ack count), zero_windows (tcp.analysis.zero_window count),
+      rtt_syn (SYN -> SYN-ACK handshake latency in seconds; null when either is missing),
+      rtt_avg (mean tcp.analysis.ack_rtt in seconds; null when no ACK RTT was measured)
+    Text prints rtt_syn/rtt_avg in milliseconds. Sorted by stream.
+  endpoints(limit=20)  -> data {rows:[EndpointStat], total}
+    EndpointStat: addr, port, packets, bytes (tx+rx), tx_bytes, rx_bytes
+    Keyed by (proto, addr, port); sorted by bytes descending.
+  timeline(bucket=1.0, limit=50)  -> data {bucket, rows:[{start_sec, frames, bytes}], total}
+    start_sec is relative to the first frame (bucket_index * bucket); fixed-width buckets,
+    bucket must be > 0. Only buckets up to the last frame are emitted.
+
+Prerequisite fields: frame.time_relative, frame.time_delta, tcp.analysis.* (see inspect("fields:frame") / fields:tcp).
+Example: open("cap.pcapng") | stats(limit=5) | endpoints(limit=10) | timeline(bucket=0.5)"#;
+    text.to_string()
+}
+
+fn names_text() -> String {
+    let text = r#"Name and context resolution (post-pass annotations added to existing layers):
+  ip.src.resolved, ip.dst.resolved  - hostname when known: in-capture DNS A answers (deterministic)
+      or online PTR reverse DNS only when open(..., resolve=true) (non-deterministic, opt-in, cached)
+  ip.src.scope, ip.dst.scope, ipv6.src.scope, ipv6.dst.scope - address class:
+      private, loopback, link_local, multicast, broadcast, global, reserved
+  eth.src.vendor, eth.dst.vendor - MAC OUI vendor name (embedded table)
+  tcp.srcport.service, tcp.dstport.service, udp.srcport.service, udp.dstport.service - well-known port service name
+  TLS certificate fields (from X.509 certificates in handshakes):
+      tls.handshake.cert_subject, tls.handshake.cert_san (comma-separated), tls.handshake.cert_issuer,
+      tls.handshake.cert_not_before, tls.handshake.cert_not_after
+Notes:
+  - resolve defaults to false: offline captures are deterministic unless you pass resolve=true
+  - open(..., key="privkey.pem") enables RSA key-exchange TLS decryption; keylog= is the SSLKEYLOGFILE path
+  - fields are appended to the existing frame/eth/ip/ipv6/tcp/udp/tls layers, so filter/select work on them
+Examples:
+  filter("ip.dst.resolved contains \"example\"") | select(frame, ip.dst, ip.dst.resolved)
+  filter("tcp.dstport.service == \"https\"") | select(frame, tcp.dstport, tcp.dstport.service)
+  filter("eth.src.vendor contains \"Intel\"")
+  filter("tls.handshake.cert_subject contains \"example\"") | select(frame, tls.handshake.cert_subject, tls.handshake.cert_not_after)"#;
+    text.to_string()
+}
+
+fn schema_text() -> String {
+    let text = r#"Schema-driven protocol definitions for unknown (`data`) payloads:
+  define(schema=<json string or path to .json>)    register a schema (re-dissects an open capture)
+  open(path, schema=<path to .json>)               use a schema for this capture only
+  Defined field names + the protocol name become valid in filter(...) and select(...).
+JSON format (all keys optional except name/fields):
+  {
+    "name": "myproto",                  // lowercase protocol name [a-z][a-z0-9_]*
+    "label": "My Protocol",
+    "match": {                          // conditions are ANDed; applied to frames whose top protocol is data
+      "ports": [9999],                  // src or dst port
+      "proto": "udp",                   // "tcp" | "udp" | "any"
+      "magic": "deadbeef"               // hex bytes the payload must start with
+    },
+    "fields": [
+      {"name": "myproto.type", "label": "Type", "offset": 0, "size": 2,
+       "endian": "big", "type": "u16"},
+      {"name": "myproto.id", "offset": 2, "size": 2, "endian": "little", "type": "u16"},
+      {"name": "myproto.flags", "offset": 4, "size": 1, "type": "u8", "mask": "0x0f"},
+      {"name": "myproto.mac", "offset": 5, "size": 6, "type": "mac"},
+      {"name": "myproto.name", "offset": 11, "type": "cstring"},
+      {"name": "myproto.body", "offset": 16, "type": "rest"}
+    ]
+  }
+Field types: u8/u16/u32/u64, i8/i16/i32/i64, ipv4, ipv6, mac, ascii/utf8, hex, bytes, cstring, rest,
+  pstring8/pstring16 (length-prefixed string), tlv (tlv_type_size, tlv_len_size, tlv_value_type, tlv_type_map).
+  Optional: endian (big default / little), mask (hex, integer types), count (repeat fixed-size field).
+Matching frames get a `myproto` layer with the decoded fields; the original `data` layer is replaced.
+Field names must start with "<name>." and use lowercase letters, digits, '_' or '.'.
+Example: define(schema="{\"name\":\"myproto\",\"match\":{\"ports\":[9999],\"proto\":\"udp\"},\"fields\":[{\"name\":\"myproto.type\",\"offset\":0,\"size\":2,\"type\":\"u16\"}]}")
+         | open("cap.pcapng") | filter("myproto.type == 1") | select(frame, myproto.type)
+Note: define(...) before open applies to that open; define(...) with a capture already open re-dissects
+its raw frames and re-applies the current filter. undo() reverts both the schema and the capture."#;
+    text.to_string()
+}
+
+fn evidence_text() -> String {
+    let text = r#"Evidence provenance:
+  show(frame, ranges=true, raw=true, limit=256)
+    - default show(frame) output is unchanged (field tree only)
+    - ranges=true adds a "layers:" block listing every layer as
+        #index protocol [start..end) len=N (reassembled)
+      (indices are 0-based layer positions; reassembled stream layers have range [0..0) and no frame bytes)
+      and per-layer {index, range:[start,end], reassembled} in data.layers
+    - raw=true appends a hex+ASCII dump of the frame's captured bytes (16 bytes per row, offset column, |ascii|),
+      truncated to limit bytes (default 256, max 1024); data.raw = {hex, bytes, total_bytes, truncated}
+  findings(severity?, limit=50, evidence=true)
+    - default findings(...) output is unchanged
+    - evidence=true appends one "  evidence: frame N proto [start..end) len=L hex=... ascii=\"...\"" line per finding
+      (first referenced frame, the layer matching the finding category, up to 64 bytes of that layer's bytes)
+      and data.findings[i].evidence = {frame, layer_index, protocol, start, end, length, snippet_bytes, truncated, hex, ascii}
+Examples:
+  open("cap.pcapng") | show(frame=2, ranges=true)
+  open("cap.pcapng") | show(frame=2, raw=true, limit=128)
+  open("cap.pcapng") | findings(severity="medium", evidence=true)"#;
     text.to_string()
 }
 
@@ -163,12 +291,19 @@ Common `data` shapes:
   open / summary: capture summary {frames, bytes, duration_s, protocols:[{name, frames, bytes, pct}], streams, findings_count} (+ invariants_ok, source for open)
   protocols: {protocols:[{name, frames, bytes, pct}]}
   conversations: {rows:[{stream, proto, client, server, packets, bytes, duration_s}], total}
+  stats: {rows:[{stream, proto, client, server, packets, bytes, duration, bytes_c2s, bytes_s2c, retransmissions, dup_acks, zero_windows, rtt_syn, rtt_avg}], total}
+  endpoints: {rows:[{addr, port, packets, bytes, tx_bytes, rx_bytes}], total}
+  timeline: {bucket, rows:[{start_sec, frames, bytes}], total}
+  define: {name, fields, schemas, redissected, selected}
   filter: {matched, total}
   select: {columns, rows:[[..]], matched_total, truncated}
   limit: {selected}
   show: {frame, info, top_protocol, layers:[{protocol, name, fields:[{field, value}]}]}
+    + with ranges=true layers gain {index, range:[start, end], reassembled}
+    + with raw=true data gains {raw: {hex, bytes, total_bytes, truncated}}
   follow: {stream, transport, directions:[{label, from, to, bytes, gaps, truncated, content}]}
   findings: {findings:[{severity, category, title, frames, detail}], total}
+    + with evidence=true each finding gains {evidence: {frame, layer_index, protocol, start, end, length, snippet_bytes, truncated, hex, ascii}}
   annotate: {frame, note}
   export: {path, bytes_written}
   diff: {frames_delta, protocols_added, protocols_removed, findings_delta}
@@ -180,11 +315,16 @@ fn limits_text() -> String {
     [
         "select: rows default 50, max 500; each field value truncated to 200 chars (\"...\" suffix)",
         "conversations: limit default 20",
-        "findings: limit default 50",
+        "stats: limit default 20",
+        "endpoints: limit default 20",
+        "timeline: limit default 50; bucket default 1.0 seconds (must be > 0)",
+        "findings: limit default 50; evidence snippet up to 64 bytes of the finding's layer",
         "follow: byte limit default 4096; follow text capped at 200 lines",
-        "show: text capped at 120 lines; field values truncated to 200 chars",
+        "show: text capped at 120 lines; field values truncated to 200 chars; raw dump default 256 bytes, max 1024",
         "summary/open text: compact, ~2 lines (<= ~250 tokens)",
-        "undo history: capped at 32 snapshots (open/filter/limit/annotate are undoable)",
+        "define: one schema per call; schemas accumulate until tx reset (not cleared by open)",
+        "undo history: capped at 32 snapshots (open/filter/limit/annotate/define are undoable)",
+        "prefilter: open(...)+filter(l2-l4 fields) skips the stream post-pass; the next command that needs app layers lazily re-dissects from raw frames",
     ]
     .join("\n")
 }

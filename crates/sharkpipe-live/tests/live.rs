@@ -1,4 +1,7 @@
-use sharkpipe_live::{capture_to_file, devices, LiveError};
+use sharkpipe_live::{
+    capture_to_file, capture_to_files, capture_to_raw, devices, CaptureConfig, LiveDevice,
+    LiveError,
+};
 use std::path::PathBuf;
 
 fn temp_out(tag: &str) -> PathBuf {
@@ -7,6 +10,43 @@ fn temp_out(tag: &str) -> PathBuf {
         tag,
         std::process::id()
     ))
+}
+
+/// Probe-style device selection shared by the live tests: returns None when
+/// the pcap library is unavailable or no device is listed (test skips).
+fn pick_device() -> Option<LiveDevice> {
+    let devs = match devices() {
+        Ok(v) => v,
+        Err(LiveError::Unavailable(e)) => {
+            println!("skip: pcap unavailable: {}", e);
+            return None;
+        }
+        Err(LiveError::Permission(e)) => {
+            println!("skip: device listing denied: {}", e);
+            return None;
+        }
+        Err(e) => panic!("unexpected error from devices(): {}", e),
+    };
+    let is_virtual = |desc: &str| {
+        let d = desc.to_ascii_lowercase();
+        ["wan miniport", "bluetooth", "virtual", "tap", "tunnel", "zerotier"]
+            .iter()
+            .any(|k| d.contains(k))
+    };
+    let dev = devs
+        .iter()
+        .find(|d| d.loopback)
+        .or_else(|| {
+            devs.iter()
+                .find(|d| !d.loopback && !is_virtual(&d.description))
+        })
+        .or_else(|| devs.iter().find(|d| !d.loopback))
+        .or_else(|| devs.first())
+        .cloned();
+    if dev.is_none() {
+        println!("skip: no capture devices");
+    }
+    dev
 }
 
 #[test]
@@ -34,7 +74,7 @@ fn devices_smoke() {
 #[test]
 fn capture_requires_device() {
     let out = temp_out("bad-dev");
-    let res = capture_to_file(r"\Device\NPF_DOES_NOT_EXIST", &out, Some(1), Some(1));
+    let res = capture_to_file(r"\Device\NPF_DOES_NOT_EXIST", &out, Some(1), Some(1), None);
     match res {
         Err(LiveError::Device(_)) | Err(LiveError::Unavailable(_)) => {}
         other => panic!("expected Device/Unavailable error, got {:?}", other),
@@ -43,32 +83,101 @@ fn capture_requires_device() {
 }
 
 #[test]
+fn capture_config_validation_rejects_zero_values() {
+    let out = temp_out("bad-cfg");
+    let dev = r"\Device\NPF_DOES_NOT_EXIST";
+    // Validation runs before any device access, so these are deterministic
+    // even without Npcap.
+    let cases: [CaptureConfig; 3] = [
+        CaptureConfig {
+            ring: Some(0),
+            ..CaptureConfig::default()
+        },
+        CaptureConfig {
+            rotate_size: Some(0),
+            ..CaptureConfig::default()
+        },
+        CaptureConfig {
+            rotate_seconds: Some(0),
+            ..CaptureConfig::default()
+        },
+    ];
+    for cfg in cases {
+        match capture_to_files(dev, &out, &cfg) {
+            Err(LiveError::InvalidArgument(msg)) => {
+                println!("rejected as expected: {}", msg);
+            }
+            other => panic!("expected InvalidArgument, got {:?}", other),
+        }
+    }
+    let _ = std::fs::remove_file(&out);
+}
+
+#[test]
+fn invalid_capture_filter_is_reported() {
+    let Some(dev) = pick_device() else {
+        return;
+    };
+    let res = capture_to_raw(
+        &dev.name,
+        Some(1),
+        Some(1),
+        Some("this is (not a valid bpf filter"),
+        &mut |_| {},
+    );
+    match res {
+        Err(LiveError::Device(msg)) if msg.contains("invalid capture filter") => {
+            println!("invalid filter rejected: {}", msg);
+        }
+        Err(LiveError::Device(msg)) => {
+            // Device could not be opened (e.g. Npcap without Administrator) —
+            // the filter is compiled only after a successful open.
+            println!("skip: device {} could not be opened: {}", dev.name, msg);
+        }
+        Err(LiveError::Permission(e)) | Err(LiveError::Unavailable(e)) => {
+            println!("skip: {}", e);
+        }
+        other => panic!("expected invalid capture filter error, got {:?}", other),
+    }
+}
+
+#[test]
+fn valid_capture_filter_captures() {
+    let Some(dev) = pick_device() else {
+        return;
+    };
+    let mut count = 0u64;
+    let res = capture_to_raw(&dev.name, Some(1), Some(1), Some("ip or arp"), &mut |_| {
+        count += 1;
+    });
+    match res {
+        Ok(stats) => {
+            println!(
+                "filtered capture on {}: {} packets, {} bytes",
+                dev.name, stats.packets, stats.bytes
+            );
+            assert_eq!(stats.packets, count);
+        }
+        Err(LiveError::Permission(e)) => println!("skip: permission denied: {}", e),
+        Err(LiveError::Device(msg)) => {
+            // Typically a non-admin open failure; a filter failure would have
+            // said "invalid capture filter" and is not acceptable here.
+            assert!(
+                !msg.contains("invalid capture filter"),
+                "valid filter rejected: {}",
+                msg
+            );
+            println!("skip: device {} could not be opened: {}", dev.name, msg);
+        }
+        Err(LiveError::Unavailable(e)) => println!("skip: {}", e),
+        Err(e) => panic!("unexpected error: {}", e),
+    }
+}
+
+#[test]
 #[ignore = "needs Npcap + Administrator privileges and live traffic"]
 fn real_capture_roundtrip() {
-    let devs = match devices() {
-        Ok(v) => v,
-        Err(e) => {
-            println!("skip: devices() failed: {}", e);
-            return;
-        }
-    };
-    let is_virtual = |desc: &str| {
-        let d = desc.to_ascii_lowercase();
-        ["wan miniport", "bluetooth", "virtual", "tap", "tunnel", "zerotier"]
-            .iter()
-            .any(|k| d.contains(k))
-    };
-    let Some(dev) = devs
-        .iter()
-        .find(|d| d.loopback)
-        .or_else(|| {
-            devs.iter()
-                .find(|d| !d.loopback && !is_virtual(&d.description))
-        })
-        .or_else(|| devs.iter().find(|d| !d.loopback))
-        .or_else(|| devs.first())
-    else {
-        println!("skip: no capture devices");
+    let Some(dev) = pick_device() else {
         return;
     };
     println!("capturing on {} ({})", dev.name, dev.description);
@@ -84,7 +193,7 @@ fn real_capture_roundtrip() {
             .ok();
     }
     let out = temp_out("real");
-    let stats = match capture_to_file(&dev.name, &out, Some(10), Some(3)) {
+    let stats = match capture_to_file(&dev.name, &out, Some(10), Some(3), None) {
         Ok(s) => s,
         Err(LiveError::Permission(e)) => {
             println!("skip: permission denied (run as Administrator): {}", e);

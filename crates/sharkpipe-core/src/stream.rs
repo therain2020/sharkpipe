@@ -3,7 +3,7 @@
 //! DNS-over-TCP, SSH) over them, and attaches the resulting protocol layers to
 //! the frame where each message completes.
 
-use crate::dissect::{dns, http, http2, mqtt, smtp, ssh, tls, websocket};
+use crate::dissect::{dns, grpc, http, http2, mqtt, mysql, pgsql, redis, smb2, smtp, ssh, tls, websocket};
 use crate::flow::{Flow, FlowTable, Transport};
 use crate::types::{ExpertInfo, Field, FieldValue, Packet, Severity};
 use sharkpipe_tlsdecrypt::KeyLog;
@@ -230,8 +230,42 @@ fn looks_like_smtp(p: &[u8]) -> bool {
     p.starts_with(b"220 ") || p.starts_with(b"EHLO ") || p.starts_with(b"HELO ")
 }
 
+/// Minimum number of streamable TCP flows before the stream post-pass is
+/// parallelized (small captures stay sequential to avoid thread overhead).
+const PARALLEL_MIN_FLOWS: usize = 8;
+/// Minimum total flow byte count before the stream post-pass is parallelized.
+const PARALLEL_MIN_BYTES: u64 = 64 * 1024;
+
+// Compile-time check: `KeyLog` is shared read-only across stream workers.
+const _: fn() = || {
+    fn assert_sync<T: Sync>() {}
+    assert_sync::<KeyLog>();
+};
+
 /// Run the stream post-pass over all TCP flows and attach events to frames.
+///
+/// Flows are processed in parallel when there are enough of them (see
+/// [`PARALLEL_MIN_FLOWS`] / [`PARALLEL_MIN_BYTES`]) using `std::thread::scope`
+/// with no external dependencies. Each flow is reassembled and dissected
+/// independently; worker-local event lists are merged back in flow order, so
+/// the event sequence — and therefore the output — is identical to the
+/// sequential implementation ([`dissect_streams_sequential`]).
 pub fn dissect_streams(frames: &mut [Packet], flows: &FlowTable, keylog: Option<&KeyLog>) {
+    let events = collect_events_parallel(flows, keylog);
+    apply_events(frames, events);
+}
+
+/// Sequential reference implementation of [`dissect_streams`].
+pub fn dissect_streams_sequential(
+    frames: &mut [Packet],
+    flows: &FlowTable,
+    keylog: Option<&KeyLog>,
+) {
+    let events = collect_events_sequential(flows, keylog);
+    apply_events(frames, events);
+}
+
+fn collect_events_sequential(flows: &FlowTable, keylog: Option<&KeyLog>) -> Vec<StreamEvent> {
     let mut events: Vec<StreamEvent> = Vec::new();
     for flow in flows.flows() {
         if flow.key.transport != Transport::Tcp {
@@ -247,7 +281,80 @@ pub fn dissect_streams(frames: &mut [Packet], flows: &FlowTable, keylog: Option<
         let s2c = s2c_buf.byte_stream();
         process_flow(flow, &c2s, &s2c, keylog, &mut events);
     }
-    apply_events(frames, events);
+    events
+}
+
+/// Dissect one flow into `out` (worker body shared by both paths).
+fn collect_flow_events(flow: &Flow, keylog: Option<&KeyLog>, out: &mut Vec<StreamEvent>) {
+    let Some((c2s_buf, s2c_buf)) = flow.ordered_tcp_buffers() else {
+        return;
+    };
+    if !c2s_buf.has_data() && !s2c_buf.has_data() {
+        return;
+    }
+    let c2s = c2s_buf.byte_stream();
+    let s2c = s2c_buf.byte_stream();
+    process_flow(flow, &c2s, &s2c, keylog, out);
+}
+
+fn collect_events_parallel(flows: &FlowTable, keylog: Option<&KeyLog>) -> Vec<StreamEvent> {
+    let all = flows.flows();
+    let mut eligible: Vec<usize> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for (idx, flow) in all.iter().enumerate() {
+        if flow.key.transport != Transport::Tcp {
+            continue;
+        }
+        let Some((c2s_buf, s2c_buf)) = flow.ordered_tcp_buffers() else {
+            continue;
+        };
+        if !c2s_buf.has_data() && !s2c_buf.has_data() {
+            continue;
+        }
+        eligible.push(idx);
+        total_bytes = total_bytes.saturating_add(flow.byte_count());
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if workers <= 1 || eligible.len() < PARALLEL_MIN_FLOWS || total_bytes < PARALLEL_MIN_BYTES {
+        return collect_events_sequential(flows, keylog);
+    }
+    let workers = workers.min(eligible.len());
+    let chunk_size = eligible.len().div_ceil(workers);
+
+    // Each worker processes a contiguous chunk of eligible flows in ascending
+    // flow order, so joining the chunks in spawn order reproduces the exact
+    // sequential event order.
+    let mut chunks: Vec<Vec<(usize, Vec<StreamEvent>)>> = Vec::with_capacity(workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in eligible.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut out: Vec<(usize, Vec<StreamEvent>)> = Vec::with_capacity(chunk.len());
+                for &idx in chunk {
+                    let mut evs: Vec<StreamEvent> = Vec::new();
+                    collect_flow_events(&all[idx], keylog, &mut evs);
+                    out.push((idx, evs));
+                }
+                out
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(res) => chunks.push(res),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+    });
+
+    let mut events: Vec<StreamEvent> = Vec::new();
+    for chunk in chunks {
+        for (_, evs) in chunk {
+            events.extend(evs);
+        }
+    }
+    events
 }
 
 fn process_flow(
@@ -287,6 +394,7 @@ fn dissect_plain_stream(
 
     if (alpn == Some("h2") || c2s.bytes.starts_with(H2_PREFACE)) && !is_port(&[53]) {
         http2::dissect_stream(c2s, s2c, out);
+        grpc::dissect_stream(c2s, s2c, out);
     } else if is_port(&[53]) {
         dns::dissect_tcp_stream(c2s, s2c, out);
     } else if is_port(&[80, 8000, 8080, 8888])
@@ -308,6 +416,14 @@ fn dissect_plain_stream(
         || looks_like_smtp(&s2c.bytes[..s2c.len().min(6)])
     {
         smtp::dissect_stream(c2s, s2c, out);
+    } else if is_port(&[445]) || smb2::looks_like(&c2s.bytes) || smb2::looks_like(&s2c.bytes) {
+        smb2::dissect_stream(c2s, s2c, out);
+    } else if is_port(&[5432]) {
+        pgsql::dissect_stream(c2s, s2c, out);
+    } else if is_port(&[3306]) {
+        mysql::dissect_stream(c2s, s2c, out);
+    } else if is_port(&[6379]) {
+        redis::dissect_stream(c2s, s2c, out);
     }
 }
 

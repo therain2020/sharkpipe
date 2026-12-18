@@ -67,6 +67,7 @@ enum Command {
     /// Run the MCP server over stdio
     Mcp,
     /// List capture devices or capture live traffic to a pcapng file
+    #[command(after_long_help = "With rotation options (--rotate-size / --rotate-seconds / --ring) output files are numbered next to --out: cap.pcapng -> cap-00001.pcapng, cap-00002.pcapng, ...")]
     Live {
         /// Capture device name or index (omit to list devices)
         #[arg(long)]
@@ -83,7 +84,49 @@ enum Command {
         /// Print a summary of the captured file
         #[arg(long)]
         summary: bool,
+        /// BPF capture filter (e.g. "tcp port 443")
+        #[arg(long, value_name = "BPF")]
+        filter: Option<String>,
+        /// Rotate to a new numbered file when the current file reaches this size (bytes, or K/M suffix = KiB/MiB)
+        #[arg(long, value_name = "SIZE")]
+        rotate_size: Option<String>,
+        /// Rotate to a new numbered file after this many seconds
+        #[arg(long, visible_alias = "rotate-duration", value_name = "SECONDS")]
+        rotate_seconds: Option<u64>,
+        /// Keep at most N rotated files, deleting the oldest files created by this run
+        #[arg(long, value_name = "N")]
+        ring: Option<usize>,
     },
+}
+
+/// Parse a `--rotate-size` value: plain integer bytes, or a `K` / `M` suffix
+/// meaning KiB / MiB (also accepts `KB`/`KiB`/`MB`/`MiB`, case-insensitive).
+fn parse_size(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Err("empty size".to_string());
+    }
+    let lower = t.to_ascii_lowercase();
+    let (num, mult): (&str, u64) = if let Some(p) = lower.strip_suffix("mib").or_else(|| lower.strip_suffix("mb")).or_else(|| lower.strip_suffix("m")) {
+        (p, 1024 * 1024)
+    } else if let Some(p) = lower.strip_suffix("kib").or_else(|| lower.strip_suffix("kb")).or_else(|| lower.strip_suffix("k")) {
+        (p, 1024)
+    } else if let Some(p) = lower.strip_suffix('b') {
+        (p, 1)
+    } else {
+        (lower.as_str(), 1)
+    };
+    let num = num.trim();
+    if num.is_empty() {
+        return Err(format!("missing number in '{}'", s));
+    }
+    let v: u64 = num
+        .parse()
+        .map_err(|_| format!("expected bytes or <n>K / <n>M, got '{}'", s))?;
+    match v.checked_mul(mult) {
+        Some(v) if v > 0 => Ok(v),
+        _ => Err(format!("size must be at least 1 byte, got '{}'", s)),
+    }
 }
 
 fn fail(msg: &str) -> ! {
@@ -208,7 +251,26 @@ fn main() {
             seconds,
             out,
             summary,
+            filter,
+            rotate_size,
+            rotate_seconds,
+            ring,
         } => {
+            // Validate the new option values before touching any device so
+            // bad input fails fast with a clear message.
+            let rotate_size_bytes = match rotate_size.as_deref() {
+                Some(v) => match parse_size(v) {
+                    Ok(n) => Some(n),
+                    Err(e) => fail(&format!("invalid --rotate-size '{}': {}", v, e)),
+                },
+                None => None,
+            };
+            if rotate_seconds == Some(0) {
+                fail("invalid --rotate-seconds '0': must be at least 1");
+            }
+            if ring == Some(0) {
+                fail("invalid --ring '0': must be at least 1");
+            }
             let Some(iface) = iface else {
                 match sharkpipe_live::devices() {
                     Ok(devs) => {
@@ -233,19 +295,92 @@ fn main() {
                 },
                 Err(_) => iface,
             };
-            match sharkpipe_live::capture_to_file(&device, Path::new(&out), count, seconds) {
-                Ok(stats) => {
-                    println!(
-                        "captured {} packets ({} bytes) -> {}",
-                        stats.packets, stats.bytes, out
-                    );
-                    if summary {
-                        let src = format!("open(\"{}\") | summary()", escape_script_string(&out));
-                        eval_script(&src, false, false);
+            let filter = filter
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let cfg = sharkpipe_live::CaptureConfig {
+                count,
+                seconds,
+                filter: filter.map(|s| s.to_string()),
+                rotate_size: rotate_size_bytes,
+                rotate_seconds,
+                ring,
+            };
+            if cfg.rotation_enabled() {
+                match sharkpipe_live::capture_to_files(&device, Path::new(&out), &cfg) {
+                    Ok(stats) => {
+                        let kept = stats.kept_files();
+                        println!(
+                            "captured {} packets ({} bytes) -> {} file(s)",
+                            stats.packets,
+                            stats.bytes,
+                            kept.len()
+                        );
+                        for f in &kept {
+                            println!(
+                                "  {} ({} packets, {} bytes)",
+                                f.path.display(),
+                                f.packets,
+                                f.bytes
+                            );
+                        }
+                        if summary {
+                            for f in &kept {
+                                let p = f.path.to_string_lossy();
+                                let src =
+                                    format!("open(\"{}\") | summary()", escape_script_string(&p));
+                                eval_script(&src, false, false);
+                            }
+                        }
                     }
+                    Err(e) => fail(&e.to_string()),
                 }
-                Err(e) => fail(&e.to_string()),
+            } else {
+                match sharkpipe_live::capture_to_file(&device, Path::new(&out), count, seconds, filter) {
+                    Ok(stats) => {
+                        println!(
+                            "captured {} packets ({} bytes) -> {}",
+                            stats.packets, stats.bytes, out
+                        );
+                        if summary {
+                            let src =
+                                format!("open(\"{}\") | summary()", escape_script_string(&out));
+                            eval_script(&src, false, false);
+                        }
+                    }
+                    Err(e) => fail(&e.to_string()),
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_size;
+
+    #[test]
+    fn parse_size_bytes_and_suffixes() {
+        assert_eq!(parse_size("1024"), Ok(1024));
+        assert_eq!(parse_size(" 64 "), Ok(64));
+        assert_eq!(parse_size("1K"), Ok(1024));
+        assert_eq!(parse_size("2k"), Ok(2048));
+        assert_eq!(parse_size("3M"), Ok(3 * 1024 * 1024));
+        assert_eq!(parse_size("4m"), Ok(4 * 1024 * 1024));
+        assert_eq!(parse_size("2MiB"), Ok(2 * 1024 * 1024));
+        assert_eq!(parse_size("8KiB"), Ok(8 * 1024));
+        assert_eq!(parse_size("512B"), Ok(512));
+    }
+
+    #[test]
+    fn parse_size_rejects_bad_values() {
+        assert!(parse_size("").is_err());
+        assert!(parse_size("abc").is_err());
+        assert!(parse_size("12X").is_err());
+        assert!(parse_size("K").is_err());
+        assert!(parse_size("0").is_err());
+        assert!(parse_size("0K").is_err());
+        assert!(parse_size("-5").is_err());
     }
 }

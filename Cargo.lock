@@ -220,14 +220,14 @@ dependencies = [
 
 [[package]]
 name = "sharkpipe-bridge"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sharkpipe-core",
 ]
 
 [[package]]
 name = "sharkpipe-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "serde_json",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "sharkpipe-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "md-5",
  "regex",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "sharkpipe-lang"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -262,14 +262,14 @@ dependencies = [
 
 [[package]]
 name = "sharkpipe-live"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sharkpipe-core",
 ]
 
 [[package]]
 name = "sharkpipe-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "sharkpipe-tlsdecrypt"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "syn"

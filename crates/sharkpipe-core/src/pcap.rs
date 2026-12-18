@@ -31,6 +31,16 @@ pub fn read_frames(bytes: &[u8]) -> Result<Vec<RawFrame>, PcapError> {
     }
 }
 
+#[inline]
+fn u32_at(b: &[u8], off: usize, big: bool) -> u32 {
+    let arr = [b[off], b[off + 1], b[off + 2], b[off + 3]];
+    if big {
+        u32::from_be_bytes(arr)
+    } else {
+        u32::from_le_bytes(arr)
+    }
+}
+
 fn read_pcap(bytes: &[u8]) -> Result<Vec<RawFrame>, PcapError> {
     let magic = le_u32(bytes).unwrap();
     let (big_endian, nano) = match magic {
@@ -40,34 +50,25 @@ fn read_pcap(bytes: &[u8]) -> Result<Vec<RawFrame>, PcapError> {
         MAGIC_PCAP_BE_NS => (true, true),
         _ => return Err(PcapError::Malformed(format!("unknown magic 0x{:08x}", magic))),
     };
-    let rhs = |b: &[u8]| -> u32 {
-        if big_endian {
-            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-        } else {
-            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-        }
-    };
-    let link_type = if big_endian {
-        u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as u16
-    } else {
-        le_u32(&bytes[20..24]).unwrap() as u16
-    };
+    let link_type = u32_at(bytes, 20, big_endian) as u16;
     let mut off = 24usize;
-    let mut frames = Vec::new();
+    // Rough lower-bound estimate (~64 bytes per record) to cut reallocations.
+    let mut frames = Vec::with_capacity((bytes.len() / 64).max(8));
     let mut number = 1u32;
-    while off < bytes.len() {
-        if off + 16 > bytes.len() {
+    let len = bytes.len();
+    while off < len {
+        if off + 16 > len {
             return Err(PcapError::Truncated(format!(
                 "packet header at offset {} out of range",
                 off
             )));
         }
-        let ts_sec = rhs(&bytes[off..off + 4]) as i64;
-        let ts_frac = rhs(&bytes[off + 4..off + 8]);
-        let incl_len = rhs(&bytes[off + 8..off + 12]) as usize;
-        let orig_len = rhs(&bytes[off + 12..off + 16]) as u32;
+        let ts_sec = u32_at(bytes, off, big_endian) as i64;
+        let ts_frac = u32_at(bytes, off + 4, big_endian);
+        let incl_len = u32_at(bytes, off + 8, big_endian) as usize;
+        let orig_len = u32_at(bytes, off + 12, big_endian);
         off += 16;
-        if off + incl_len > bytes.len() {
+        if off + incl_len > len {
             return Err(PcapError::Truncated(format!(
                 "packet data at offset {} out of range",
                 off
@@ -152,7 +153,8 @@ fn read_pcapng(bytes: &[u8]) -> Result<Vec<RawFrame>, PcapError> {
     let mut off = 0usize;
     let mut big = false;
     let mut interfaces: Vec<Interface> = Vec::new();
-    let mut frames = Vec::new();
+    // Rough lower-bound estimate (~128 bytes per block) to cut reallocations.
+    let mut frames = Vec::with_capacity((bytes.len() / 128).max(8));
     let mut number = 1u32;
 
     while off < bytes.len() {

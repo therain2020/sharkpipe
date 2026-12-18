@@ -4,7 +4,9 @@ use crate::parse::{parse_script, Arg, Stmt, Value};
 use crate::{inspect, LangError, Output};
 use serde_json::{json, Value as JsonValue};
 use sharkpipe_core::export::{export, ExportFormat, ExportRequest};
-use sharkpipe_core::{Capture, CaptureOptions, CompiledFilter, FollowMode, Packet};
+use sharkpipe_core::schema::{self, ProtoSchema};
+use sharkpipe_core::tcpstat;
+use sharkpipe_core::{Capture, CaptureOptions, CompiledFilter, FieldValue, FollowMode, Packet, RawFrame};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -19,12 +21,36 @@ const FOLLOW_DEFAULT_LIMIT: usize = 4096;
 const FOLLOW_MAX_TEXT_LINES: usize = 200;
 const CONVERSATIONS_DEFAULT_LIMIT: usize = 20;
 const FINDINGS_DEFAULT_LIMIT: usize = 50;
+const STATS_DEFAULT_LIMIT: usize = 20;
+const ENDPOINTS_DEFAULT_LIMIT: usize = 20;
+const TIMELINE_DEFAULT_LIMIT: usize = 50;
+const SHOW_RAW_DEFAULT_BYTES: usize = 256;
+const SHOW_RAW_MAX_BYTES: usize = 1024;
+const EVIDENCE_SNIPPET_BYTES: usize = 64;
+
+/// Options captured at `open(...)` time so the capture can be rebuilt from its
+/// raw frames (after `define`, or for lazy full re-dissection of a prefilted
+/// capture).
+#[derive(Clone)]
+pub(crate) struct OpenCtx {
+    source: String,
+    keylog: Option<String>,
+    key: Option<String>,
+    resolve: bool,
+    tshark: bool,
+    /// Schemas passed inline via `open(..., schema=...)`.
+    schemas: Vec<ProtoSchema>,
+}
 
 #[derive(Clone)]
 pub(crate) struct Snapshot {
     capture: Option<Arc<Capture>>,
     selection: Option<Vec<u32>>,
     annotations: BTreeMap<u32, String>,
+    schemas: Vec<ProtoSchema>,
+    open_ctx: Option<OpenCtx>,
+    last_filter_expr: Option<String>,
+    partial_capture: bool,
 }
 
 pub struct Session {
@@ -39,6 +65,17 @@ pub struct Session {
     checkpoints: Vec<(String, Snapshot)>,
     undo_stack: Vec<Snapshot>,
     cp_counter: u32,
+    /// Protocol schemas registered with `define(schema=...)`.
+    schemas: Vec<ProtoSchema>,
+    /// How the current capture was opened (used to rebuild it from raw frames).
+    open_ctx: Option<OpenCtx>,
+    /// Last successful `filter(...)` expression (re-applied after re-dissection).
+    last_filter_expr: Option<String>,
+    /// True when the capture was opened with an L2–L4 prefilter and the stream
+    /// post-pass was skipped; any further command rebuilds a full capture.
+    partial_capture: bool,
+    /// Prefilter handed by `eval` to the immediately following `open(...)`.
+    pending_prefilter: Option<CompiledFilter>,
 }
 
 impl Default for Session {
@@ -127,6 +164,22 @@ fn value_to_i64(v: &Value) -> Result<i64, String> {
     }
 }
 
+fn value_to_f64(v: &Value) -> Result<f64, String> {
+    match v {
+        Value::Float(f) => Ok(*f),
+        Value::Int(i) => Ok(*i as f64),
+        Value::Str(s) => s
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("expected a number, got string {:?}", s)),
+        Value::Ident(s) => s
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("expected a number, got identifier '{}'", s)),
+        other => Err(format!("expected a number, got {}", describe_value(other))),
+    }
+}
+
 fn value_to_string_list(v: &Value) -> Result<Vec<String>, String> {
     match v {
         Value::List(items) => items.iter().map(value_to_string).collect(),
@@ -180,6 +233,166 @@ fn fmt_bytes_human(b: u64) -> String {
     } else {
         format!("{:.2} GB", bf / GB)
     }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+fn spaced_hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn ascii_preview(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| {
+            if (0x20..=0x7e).contains(&b) {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
+/// Hex+ASCII dump, 16 bytes per row: `offset: hex bytes |ascii|`.
+fn hexdump(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (row, chunk) in bytes.chunks(16).enumerate() {
+        let mut hexpart = String::new();
+        for i in 0..16 {
+            if i == 8 {
+                hexpart.push(' ');
+            }
+            match chunk.get(i) {
+                Some(b) => hexpart.push_str(&format!("{:02x} ", b)),
+                None => hexpart.push_str("   "),
+            }
+        }
+        out.push(format!(
+            "{:04x}: {} |{}|",
+            row * 16,
+            hexpart,
+            ascii_preview(chunk)
+        ));
+    }
+    out
+}
+
+fn fmt_rtt_ms(v: Option<f64>) -> String {
+    match v {
+        Some(sec) if sec.is_finite() => format!("{:.3}ms", sec * 1000.0),
+        _ => "-".to_string(),
+    }
+}
+
+/// Interpret a `schema` argument: inline JSON when it starts with `{`, else a
+/// path to a JSON file.
+fn read_json_spec(spec: &str, what: &str) -> Result<String, String> {
+    if spec.trim_start().starts_with('{') {
+        Ok(spec.to_string())
+    } else {
+        std::fs::read_to_string(spec).map_err(|e| format!("{} '{}': {}", what, spec, e))
+    }
+}
+
+/// Collect the byte range + hex snippet for a finding's first referenced frame.
+struct Evidence {
+    frame: u32,
+    layer_index: usize,
+    protocol: String,
+    start: usize,
+    end: usize,
+    snippet_bytes: usize,
+    hex: String,
+    ascii: String,
+}
+
+impl Evidence {
+    fn to_json(&self) -> JsonValue {
+        json!({
+            "frame": self.frame,
+            "layer_index": self.layer_index,
+            "protocol": self.protocol,
+            "start": self.start,
+            "end": self.end,
+            "length": self.end.saturating_sub(self.start),
+            "snippet_bytes": self.snippet_bytes,
+            "truncated": self.snippet_bytes < self.end.saturating_sub(self.start),
+            "hex": self.hex,
+            "ascii": self.ascii,
+        })
+    }
+}
+
+/// Pick the layer a finding refers to: the protocol named by the category
+/// prefix (e.g. `tcp_dup_ack` -> `tcp`, `http_basic_auth` -> `http`), or the
+/// layer carrying a bad checksum for `checksum_bad`, falling back to the last
+/// layer with a non-empty byte range.
+fn pick_evidence_layer<'a>(p: &'a Packet, category: &str) -> Option<(usize, &'a sharkpipe_core::Layer)> {
+    let has_range = |l: &sharkpipe_core::Layer| !l.reassembled && l.end > l.start;
+    if category.starts_with("checksum") {
+        if let Some(found) = p.layers.iter().enumerate().find(|(_, l)| {
+            l.fields.iter().any(|f| {
+                f.name.ends_with("checksum.status") && matches!(f.value, FieldValue::U64(0))
+            })
+        }) {
+            return Some(found);
+        }
+    }
+    let token = category.split('_').next().unwrap_or("");
+    if !token.is_empty() {
+        if let Some(found) = p
+            .layers
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.protocol == token && has_range(l))
+        {
+            return Some(found);
+        }
+    }
+    let fallback = p
+        .layers
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, l)| l.protocol != "frame" && has_range(l))
+        .or_else(|| p.layers.iter().enumerate().rev().find(|(_, l)| has_range(l)));
+    fallback
+}
+
+fn finding_evidence(cap: &Capture, f: &sharkpipe_core::Finding) -> Option<Evidence> {
+    let frame = *f.frames.first()?;
+    let pkt = cap.frame(frame)?;
+    let raw = cap
+        .raw
+        .get((frame - 1) as usize)
+        .map(|r| r.data.as_slice())
+        .unwrap_or(&[]);
+    let (layer_index, layer) = pick_evidence_layer(pkt, &f.category)?;
+    let start = layer.start.min(raw.len());
+    let end = layer.end.min(raw.len());
+    let layer_bytes = if end > start { &raw[start..end] } else { &[][..] };
+    let snippet = &layer_bytes[..layer_bytes.len().min(EVIDENCE_SNIPPET_BYTES)];
+    Some(Evidence {
+        frame,
+        layer_index,
+        protocol: layer.protocol.clone(),
+        start,
+        end,
+        snippet_bytes: snippet.len(),
+        hex: spaced_hex(snippet),
+        ascii: ascii_preview(snippet),
+    })
 }
 
 fn summary_line(cap: &Capture, label: &str) -> String {
@@ -252,14 +465,55 @@ impl Session {
             checkpoints: Vec::new(),
             undo_stack: Vec::new(),
             cp_counter: 0,
+            schemas: Vec::new(),
+            open_ctx: None,
+            last_filter_expr: None,
+            partial_capture: false,
+            pending_prefilter: None,
         }
     }
 
     pub fn eval(&mut self, script: &str, strict: bool) -> Result<Output, LangError> {
         let parsed = parse_script(script)?;
+        // Never carry a prefilter over from a previous (failed) script.
+        self.pending_prefilter = None;
+        // Filter pushdown (M21): when the script starts with `open(...)` followed
+        // immediately by `filter(expr)` and the filter only references L2–L4
+        // fields, hand the compiled filter to `open` as a prefilter so the stream
+        // post-pass can be skipped. Any later command that needs application
+        // layers triggers a lazy full re-dissection from the raw frames
+        // (`ensure_full_dissection`), restoring the same selection.
+        let mut prefilter: Option<CompiledFilter> = None;
+        let mut prefilter_filter_idx: Option<usize> = None;
+        if parsed.stmts.len() >= 2
+            && parsed.stmts[0].command == "open"
+            && parsed.stmts[1].command == "filter"
+        {
+            let open_args = CmdArgs::new(parsed.stmts[0].args.clone());
+            let open_uses_tshark = open_args
+                .named
+                .get("tshark")
+                .and_then(|v| value_to_bool(v).ok())
+                .unwrap_or(false);
+            let filter_args = CmdArgs::new(parsed.stmts[1].args.clone());
+            if !open_uses_tshark {
+                if let Some(Value::Str(expr)) = filter_args.get("expr", 0) {
+                    if let Ok(compiled) = self.compile_expr(expr) {
+                        if compiled.analyze().is_l2_l4_only {
+                            prefilter = Some(compiled);
+                            prefilter_filter_idx = Some(1);
+                        }
+                    }
+                }
+            }
+        }
         let mut last: Option<Output> = None;
         for (idx, stmt) in parsed.stmts.iter().enumerate() {
-            match self.exec(stmt, strict) {
+            if idx == 0 {
+                self.pending_prefilter = prefilter.take();
+            }
+            let allow_partial_filter = prefilter_filter_idx == Some(idx);
+            match self.exec(stmt, strict, allow_partial_filter) {
                 Ok(out) => {
                     self.last_output = Some(out.clone());
                     last = Some(out);
@@ -286,6 +540,10 @@ impl Session {
             capture: self.capture.clone(),
             selection: self.selection.clone(),
             annotations: self.annotations.clone(),
+            schemas: self.schemas.clone(),
+            open_ctx: self.open_ctx.clone(),
+            last_filter_expr: self.last_filter_expr.clone(),
+            partial_capture: self.partial_capture,
         }
     }
 
@@ -293,6 +551,10 @@ impl Session {
         self.capture = snap.capture;
         self.selection = snap.selection;
         self.annotations = snap.annotations;
+        self.schemas = snap.schemas;
+        self.open_ctx = snap.open_ctx;
+        self.last_filter_expr = snap.last_filter_expr;
+        self.partial_capture = snap.partial_capture;
     }
 
     fn push_undo(&mut self) {
@@ -309,13 +571,147 @@ impl Session {
             .ok_or_else(|| "no capture loaded; run open(path) first".to_string())
     }
 
-    fn exec(&mut self, stmt: &Stmt, strict: bool) -> Result<Output, String> {
+    /// Session schemas (`define`) plus any schema passed to the current `open`.
+    fn schemas_with_extra(&self, extra: &[ProtoSchema]) -> Vec<ProtoSchema> {
+        let mut out = self.schemas.clone();
+        for s in extra {
+            if !out.iter().any(|e| e.name == s.name) {
+                out.push(s.clone());
+            }
+        }
+        out
+    }
+
+    fn effective_schemas(&self) -> Vec<ProtoSchema> {
+        let extra: &[ProtoSchema] = self
+            .open_ctx
+            .as_ref()
+            .map(|c| c.schemas.as_slice())
+            .unwrap_or(&[]);
+        self.schemas_with_extra(extra)
+    }
+
+    /// Flattened schema field names (dotted fields + protocol names) accepted by
+    /// `filter(...)`.
+    fn extra_fields(&self) -> Vec<String> {
+        let mut set: BTreeSet<String> = BTreeSet::new();
+        for s in self.effective_schemas() {
+            for f in s.field_names() {
+                if !f.is_empty() {
+                    set.insert(f);
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    fn compile_expr(&self, expr: &str) -> Result<CompiledFilter, String> {
+        let extra = self.extra_fields();
+        if extra.is_empty() {
+            CompiledFilter::compile(expr).map_err(|e| e.to_string())
+        } else {
+            CompiledFilter::compile_with_extra_fields(expr, &extra).map_err(|e| e.to_string())
+        }
+    }
+
+    /// Capture options rebuilt from the last `open(...)` plus current schemas
+    /// (never a prefilter: rebuilds are always full dissections).
+    fn rebuild_options(&self) -> CaptureOptions {
+        CaptureOptions {
+            keylog: self.open_ctx.as_ref().and_then(|c| c.keylog.clone()),
+            key: self.open_ctx.as_ref().and_then(|c| c.key.clone()),
+            resolve: self.open_ctx.as_ref().map(|c| c.resolve).unwrap_or(false),
+            schemas: self.effective_schemas(),
+            prefilter: None,
+        }
+    }
+
+    /// Dissect `raw` with `options`, re-applying the tshark bridge fallback when
+    /// the capture was opened with `tshark=true`.
+    fn dissect_full(&self, raw: Vec<RawFrame>, source: &str, options: &CaptureOptions) -> Capture {
+        let mut cap = Capture::from_raw_with_options(source.to_string(), raw, options);
+        if self.open_ctx.as_ref().map(|c| c.tshark).unwrap_or(false) {
+            if let sharkpipe_bridge::BridgeStatus::Available { .. } = sharkpipe_bridge::probe() {
+                sharkpipe_bridge::fallback_dissect(&mut cap.frames, Path::new(source));
+                cap.recompute_derived();
+            }
+        }
+        cap
+    }
+
+    fn raw_source(&self, cap: &Capture) -> String {
+        self.open_ctx
+            .as_ref()
+            .map(|c| c.source.clone())
+            .unwrap_or_else(|| cap.source.clone())
+    }
+
+    /// Lazy full re-dissection of a prefilted capture: rebuild from raw frames
+    /// without prefilter and restore the selection from the last filter expr.
+    fn ensure_full_dissection(&mut self) -> Result<(), String> {
+        if !self.partial_capture {
+            return Ok(());
+        }
+        let cap = self.require_capture()?;
+        let raw = cap.raw.clone();
+        let source = self.raw_source(&cap);
+        let options = self.rebuild_options();
+        let new_cap = self.dissect_full(raw, &source, &options);
+        let sel = match &self.last_filter_expr {
+            Some(expr) => {
+                let compiled = self.compile_expr(expr)?;
+                Some(new_cap.apply_filter(&compiled))
+            }
+            None => self.selection.clone(),
+        };
+        self.capture = Some(Arc::new(new_cap));
+        self.selection = sel;
+        self.partial_capture = false;
+        Ok(())
+    }
+
+    /// Rebuild the open capture from its raw frames with the current schemas
+    /// (used by `define`). Returns the frame count when a capture was rebuilt.
+    fn redissect_with_schemas(&mut self) -> Result<Option<usize>, String> {
+        let Some(cap) = self.capture.clone() else {
+            return Ok(None);
+        };
+        let raw = cap.raw.clone();
+        let source = self.raw_source(&cap);
+        let options = self.rebuild_options();
+        let new_cap = self.dissect_full(raw, &source, &options);
+        let sel = match &self.last_filter_expr {
+            Some(expr) => {
+                let compiled = self.compile_expr(expr)?;
+                Some(new_cap.apply_filter(&compiled))
+            }
+            None => self.selection.clone(),
+        };
+        let n = new_cap.frames.len();
+        self.capture = Some(Arc::new(new_cap));
+        self.selection = sel;
+        self.partial_capture = false;
+        Ok(Some(n))
+    }
+
+    fn exec(&mut self, stmt: &Stmt, strict: bool, allow_partial_filter: bool) -> Result<Output, String> {
+        let cmd = stmt.command.as_str();
+        // A prefilted capture lacks application layers; any command other than
+        // `open` (and the filter that was itself pushed down) needs a full
+        // re-dissection first. Semantics stay identical to a non-prefiltered run.
+        if self.partial_capture && cmd != "open" && !(cmd == "filter" && allow_partial_filter) {
+            self.ensure_full_dissection()?;
+        }
         let args = CmdArgs::new(stmt.args.clone());
-        match stmt.command.as_str() {
+        match cmd {
             "open" => self.cmd_open(args, strict),
             "summary" => self.cmd_summary(args),
             "protocols" => self.cmd_protocols(args),
             "conversations" => self.cmd_conversations(args),
+            "stats" => self.cmd_stats(args),
+            "endpoints" => self.cmd_endpoints(args),
+            "timeline" => self.cmd_timeline(args),
+            "define" => self.cmd_define(args),
             "filter" => self.cmd_filter(args),
             "select" => self.cmd_select(args),
             "limit" => self.cmd_limit(args),
@@ -369,8 +765,51 @@ impl Session {
             Some(v) => value_to_bool(v)?,
             None => false,
         };
-        let options = CaptureOptions { keylog };
-        let mut cap =
+        // key: path to an RSA private key PEM (or inline PEM).
+        let key = match args.named.get("key") {
+            Some(v) => {
+                let s = value_to_string(v)?;
+                if s.contains("-----BEGIN") {
+                    Some(s)
+                } else if s.trim().is_empty() {
+                    None
+                } else {
+                    Some(std::fs::read_to_string(&s).map_err(|e| format!("key '{}': {}", s, e))?)
+                }
+            }
+            None => None,
+        };
+        let resolve = match args.named.get("resolve") {
+            Some(v) => value_to_bool(v)?,
+            None => false,
+        };
+        // schema: path to a schema JSON (or inline JSON), applied for this capture.
+        let mut open_schemas: Vec<ProtoSchema> = Vec::new();
+        if let Some(v) = args.named.get("schema") {
+            let spec = value_to_string(v)?;
+            let json = read_json_spec(&spec, "schema")?;
+            let proto = schema::parse_schema(&json)?;
+            proto.validate()?;
+            open_schemas.push(proto);
+        }
+        let ctx = OpenCtx {
+            source: path.clone(),
+            keylog: keylog.clone(),
+            key: key.clone(),
+            resolve,
+            tshark: use_tshark,
+            schemas: open_schemas.clone(),
+        };
+        let prefilter = self.pending_prefilter.take();
+        let partial = prefilter.is_some();
+        let options = CaptureOptions {
+            keylog,
+            key,
+            resolve,
+            schemas: self.schemas_with_extra(&open_schemas),
+            prefilter,
+        };
+        let cap =
             Capture::from_file_with_options(&path, &options).map_err(|e| format!("open failed: {}", e))?;
         let cap = match max_frames {
             Some(n) if n < cap.raw.len() => {
@@ -400,6 +839,9 @@ impl Session {
         self.push_undo();
         self.selection = None;
         self.annotations.clear();
+        self.last_filter_expr = None;
+        self.partial_capture = partial;
+        self.open_ctx = Some(ctx);
         let invariants_ok = cap.invariants.ok;
         let content: String;
         {
@@ -522,6 +964,184 @@ impl Session {
         })
     }
 
+    fn cmd_stats(&mut self, args: CmdArgs) -> Result<Output, String> {
+        let cap = self.require_capture()?;
+        let limit = match args.get("limit", 0) {
+            Some(v) => {
+                let n = value_to_i64(v)?;
+                if n < 0 {
+                    return Err("limit must be >= 0".to_string());
+                }
+                n as usize
+            }
+            None => STATS_DEFAULT_LIMIT,
+        };
+        let metrics = tcpstat::flow_metrics(&cap.frames, &cap.flows);
+        let total = metrics.len();
+        let shown = &metrics[..total.min(limit)];
+        let mut lines: Vec<String> = Vec::new();
+        for m in shown {
+            lines.push(format!(
+                "#{} {} {} -> {}  {} pkts  {}  {:.3}s  c2s={} s2c={}  retrans={} dup_acks={} zero_win={}  rtt_syn={} rtt_avg={}",
+                m.stream,
+                m.proto,
+                m.client,
+                m.server,
+                m.packets,
+                fmt_bytes_human(m.bytes),
+                m.duration,
+                fmt_bytes_human(m.bytes_c2s),
+                fmt_bytes_human(m.bytes_s2c),
+                m.retransmissions,
+                m.dup_acks,
+                m.zero_windows,
+                fmt_rtt_ms(m.rtt_syn),
+                fmt_rtt_ms(m.rtt_avg)
+            ));
+        }
+        if total > shown.len() {
+            lines.push(format!("... ({} more flows)", total - shown.len()));
+        }
+        if lines.is_empty() {
+            lines.push("no flows".to_string());
+        }
+        Ok(Output {
+            command: "stats".to_string(),
+            text: lines.join("\n"),
+            data: json!({ "rows": shown, "total": total }),
+        })
+    }
+
+    fn cmd_endpoints(&mut self, args: CmdArgs) -> Result<Output, String> {
+        let cap = self.require_capture()?;
+        let limit = match args.get("limit", 0) {
+            Some(v) => {
+                let n = value_to_i64(v)?;
+                if n < 0 {
+                    return Err("limit must be >= 0".to_string());
+                }
+                n as usize
+            }
+            None => ENDPOINTS_DEFAULT_LIMIT,
+        };
+        let stats = tcpstat::endpoint_stats(&cap.frames);
+        let total = stats.len();
+        let shown = &stats[..total.min(limit)];
+        let mut lines: Vec<String> = Vec::new();
+        for e in shown {
+            lines.push(format!(
+                "{}:{}  {} pkts  {}  tx={} rx={}",
+                e.addr,
+                e.port,
+                e.packets,
+                fmt_bytes_human(e.bytes),
+                fmt_bytes_human(e.tx_bytes),
+                fmt_bytes_human(e.rx_bytes)
+            ));
+        }
+        if total > shown.len() {
+            lines.push(format!("... ({} more endpoints)", total - shown.len()));
+        }
+        if lines.is_empty() {
+            lines.push("no endpoints".to_string());
+        }
+        Ok(Output {
+            command: "endpoints".to_string(),
+            text: lines.join("\n"),
+            data: json!({ "rows": shown, "total": total }),
+        })
+    }
+
+    fn cmd_timeline(&mut self, args: CmdArgs) -> Result<Output, String> {
+        let cap = self.require_capture()?;
+        let bucket = match args.get("bucket", 0) {
+            Some(v) => value_to_f64(v)?,
+            None => 1.0,
+        };
+        if !(bucket.is_finite() && bucket > 0.0) {
+            return Err(format!("timeline bucket must be > 0 (got {})", bucket));
+        }
+        let limit = match args.get("limit", 1) {
+            Some(v) => {
+                let n = value_to_i64(v)?;
+                if n < 0 {
+                    return Err("limit must be >= 0".to_string());
+                }
+                n as usize
+            }
+            None => TIMELINE_DEFAULT_LIMIT,
+        };
+        let buckets = tcpstat::timeline(&cap.frames, bucket);
+        let total = buckets.len();
+        let origin = cap
+            .frames
+            .iter()
+            .map(|p| p.meta.ts_epoch())
+            .fold(f64::INFINITY, f64::min);
+        let origin = if origin.is_finite() { origin } else { 0.0 };
+        let mut lines: Vec<String> = Vec::new();
+        let mut rows: Vec<JsonValue> = Vec::new();
+        for b in buckets.iter().take(limit) {
+            let rel = (b.start_sec - origin).max(0.0);
+            lines.push(format!("+{:.3}s  frames={}  bytes={}", rel, b.frames, b.bytes));
+            rows.push(json!({
+                "start_sec": rel,
+                "frames": b.frames,
+                "bytes": b.bytes,
+            }));
+        }
+        if total > rows.len() {
+            lines.push(format!("... ({} more buckets)", total - rows.len()));
+        }
+        if lines.is_empty() {
+            lines.push("no timeline buckets".to_string());
+        }
+        Ok(Output {
+            command: "timeline".to_string(),
+            text: lines.join("\n"),
+            data: json!({ "bucket": bucket, "rows": rows, "total": total }),
+        })
+    }
+
+    fn cmd_define(&mut self, args: CmdArgs) -> Result<Output, String> {
+        let raw_v = args.get("schema", 0).ok_or_else(|| {
+            "define requires a schema, e.g. define(schema=\"{...}\") or define(schema=\"myproto.json\")"
+                .to_string()
+        })?;
+        let spec = value_to_string(raw_v)?;
+        let json = read_json_spec(&spec, "schema")?;
+        let proto = schema::parse_schema(&json)?;
+        proto.validate()?;
+        let name = proto.name.clone();
+        let fields = proto.field_names();
+        self.push_undo();
+        match self.schemas.iter_mut().find(|s| s.name == name) {
+            Some(existing) => *existing = proto,
+            None => self.schemas.push(proto),
+        }
+        let redissected = self.redissect_with_schemas()?;
+        let mut lines = vec![format!("defined schema '{}' ({} fields)", name, fields.len())];
+        if let Some(n) = redissected {
+            lines.push(format!(
+                "re-dissected {} frames with {} schema(s)",
+                n,
+                self.effective_schemas().len()
+            ));
+        }
+        let schemas: Vec<String> = self.schemas.iter().map(|s| s.name.clone()).collect();
+        Ok(Output {
+            command: "define".to_string(),
+            text: lines.join("\n"),
+            data: json!({
+                "name": name,
+                "fields": fields,
+                "schemas": schemas,
+                "redissected": redissected.is_some(),
+                "selected": self.selection.as_ref().map(|s| s.len()),
+            }),
+        })
+    }
+
     fn cmd_filter(&mut self, args: CmdArgs) -> Result<Output, String> {
         let cap = self.require_capture()?;
         let expr_v = args
@@ -536,11 +1156,12 @@ impl Session {
                 ));
             }
         };
-        let compiled = CompiledFilter::compile(&expr).map_err(|e| e.to_string())?;
+        let compiled = self.compile_expr(&expr)?;
         let ids = cap.apply_filter(&compiled);
         self.push_undo();
         let matched = ids.len();
         self.selection = Some(ids);
+        self.last_filter_expr = Some(expr);
         let total = cap.frames.len();
         Ok(Output {
             command: "filter".to_string(),
@@ -641,6 +1262,9 @@ impl Session {
         self.push_undo();
         let selected = new_sel.len();
         self.selection = Some(new_sel);
+        // The selection is now explicitly capped: keep it verbatim if the
+        // capture is later re-dissected (instead of re-applying the filter).
+        self.last_filter_expr = None;
         // `select(...) | limit(n)` should keep showing the projected rows, re-capped.
         let after_select = self
             .last_output
@@ -670,6 +1294,24 @@ impl Session {
             return Err(format!("invalid frame number: {}", number));
         }
         let number = number as u32;
+        let show_ranges = match args.named.get("ranges") {
+            Some(v) => value_to_bool(v)?,
+            None => false,
+        };
+        let show_raw = match args.named.get("raw") {
+            Some(v) => value_to_bool(v)?,
+            None => false,
+        };
+        let raw_limit = match args.named.get("limit") {
+            Some(v) => {
+                let n = value_to_i64(v)?;
+                if n < 0 {
+                    return Err("limit must be >= 0".to_string());
+                }
+                (n as usize).min(SHOW_RAW_MAX_BYTES)
+            }
+            None => SHOW_RAW_DEFAULT_BYTES,
+        };
         let p = cap.frame(number).ok_or_else(|| {
             format!(
                 "frame {} not found (capture has {} frames)",
@@ -680,7 +1322,8 @@ impl Session {
         let layers_json: Vec<JsonValue> = p
             .layers
             .iter()
-            .map(|l| {
+            .enumerate()
+            .map(|(i, l)| {
                 let fields: Vec<JsonValue> = l
                     .fields
                     .iter()
@@ -691,19 +1334,39 @@ impl Session {
                         })
                     })
                     .collect();
-                json!({
+                let mut obj = json!({
                     "protocol": l.protocol,
                     "name": l.name,
                     "fields": fields,
-                })
+                });
+                if show_ranges {
+                    obj["index"] = json!(i);
+                    obj["range"] = json!([l.start, l.end]);
+                    obj["reassembled"] = json!(l.reassembled);
+                }
+                obj
             })
             .collect();
-        let data = json!({
+        let mut data = json!({
             "frame": number,
             "info": p.info,
             "top_protocol": p.top_protocol,
             "layers": layers_json,
         });
+        let raw_bytes: &[u8] = cap
+            .raw
+            .get((number - 1) as usize)
+            .map(|r| r.data.as_slice())
+            .unwrap_or(&[]);
+        if show_raw {
+            let shown = raw_bytes.len().min(raw_limit);
+            data["raw"] = json!({
+                "hex": to_hex(&raw_bytes[..shown]),
+                "bytes": shown,
+                "total_bytes": raw_bytes.len(),
+                "truncated": shown < raw_bytes.len(),
+            });
+        }
 
         let mut lines: Vec<String> = Vec::new();
         lines.push(format!(
@@ -711,6 +1374,21 @@ impl Session {
             number,
             truncate_chars(&sanitize_inline(&p.info), VALUE_MAX_CHARS)
         ));
+        if show_ranges {
+            lines.push("layers:".to_string());
+            for (i, l) in p.layers.iter().enumerate() {
+                let len = l.end.saturating_sub(l.start);
+                lines.push(format!(
+                    "  #{} {} [{}..{}) len={}{}",
+                    i,
+                    l.protocol,
+                    l.start,
+                    l.end,
+                    len,
+                    if l.reassembled { " (reassembled)" } else { "" }
+                ));
+            }
+        }
         for layer in &p.layers {
             let mut current = format!("[{}]", layer.protocol);
             let mut has_field = false;
@@ -731,6 +1409,22 @@ impl Session {
         }
         for e in &p.expert {
             lines.push(format!("! [{}] {}", e.severity.as_str(), e.message));
+        }
+        if show_raw {
+            let shown = raw_bytes.len().min(raw_limit);
+            lines.push(format!(
+                "raw bytes ({} of {}):",
+                shown,
+                raw_bytes.len()
+            ));
+            lines.extend(hexdump(&raw_bytes[..shown]));
+            if shown < raw_bytes.len() {
+                lines.push(format!(
+                    "... ({} more bytes; raw limit is capped at {} via limit=)",
+                    raw_bytes.len() - shown,
+                    SHOW_RAW_MAX_BYTES
+                ));
+            }
         }
         if lines.len() > SHOW_MAX_LINES {
             let total = lines.len();
@@ -840,6 +1534,10 @@ impl Session {
             }
             None => FINDINGS_DEFAULT_LIMIT,
         };
+        let evidence = match args.named.get("evidence") {
+            Some(v) => value_to_bool(v)?,
+            None => false,
+        };
         let filtered: Vec<&sharkpipe_core::Finding> = cap
             .findings
             .iter()
@@ -853,6 +1551,7 @@ impl Session {
         let shown: Vec<&sharkpipe_core::Finding> =
             filtered.into_iter().take(limit).collect();
         let mut lines: Vec<String> = Vec::new();
+        let mut findings_json: Vec<JsonValue> = Vec::new();
         for f in &shown {
             let frames: Vec<String> = f.frames.iter().map(|n| n.to_string()).collect();
             lines.push(format!(
@@ -863,6 +1562,27 @@ impl Session {
                 frames.join(","),
                 truncate_chars(&sanitize_inline(&f.detail), VALUE_MAX_CHARS)
             ));
+            let mut v = serde_json::to_value(*f).unwrap_or(JsonValue::Null);
+            if evidence {
+                if let Some(ev) = finding_evidence(&cap, f) {
+                    lines.push(format!(
+                        "  evidence: frame {} {} [{}..{}) len={} hex={} ascii=\"{}\"",
+                        ev.frame,
+                        ev.protocol,
+                        ev.start,
+                        ev.end,
+                        ev.end.saturating_sub(ev.start),
+                        if ev.snippet_bytes < ev.end.saturating_sub(ev.start) {
+                            format!("{}...", ev.hex)
+                        } else {
+                            ev.hex.clone()
+                        },
+                        ev.ascii
+                    ));
+                    v["evidence"] = ev.to_json();
+                }
+            }
+            findings_json.push(v);
         }
         if total > shown.len() {
             lines.push(format!("... ({} more findings)", total - shown.len()));
@@ -873,7 +1593,7 @@ impl Session {
         Ok(Output {
             command: "findings".to_string(),
             text: lines.join("\n"),
-            data: json!({ "findings": shown, "total": total }),
+            data: json!({ "findings": findings_json, "total": total }),
         })
     }
 
@@ -1042,6 +1762,9 @@ impl Session {
         path: Option<&str>,
         stream: Option<u32>,
     ) -> Result<Output, LangError> {
+        if self.partial_capture {
+            self.ensure_full_dissection().map_err(LangError::Argument)?;
+        }
         let cap = self
             .capture
             .clone()
@@ -1118,6 +1841,12 @@ impl Session {
                 self.checkpoints.clear();
                 self.undo_stack.clear();
                 self.last_output = None;
+                self.last_select_fields = None;
+                self.schemas.clear();
+                self.open_ctx = None;
+                self.last_filter_expr = None;
+                self.partial_capture = false;
+                self.pending_prefilter = None;
                 Ok("session reset".to_string())
             }
             other => Err(LangError::Tx(format!(

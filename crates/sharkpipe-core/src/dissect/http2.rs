@@ -35,6 +35,143 @@ pub fn dissect_stream(c2s: &ByteStream, s2c: &ByteStream, out: &mut Vec<StreamEv
     dissect_direction(s2c, out);
 }
 
+/// Per-stream view of one HTTP/2 direction (used by higher-level dissectors
+/// such as gRPC): decoded headers and the byte ranges of DATA payloads.
+#[derive(Debug, Clone, Default)]
+pub struct H2StreamView {
+    pub streamid: u32,
+    /// Header fields received on this stream in this direction, in order
+    /// (request headers, response headers, trailers, ...).
+    pub headers: Vec<(String, String)>,
+    /// DATA payload byte ranges `(start, end)` within the direction's
+    /// `ByteStream` (padding excluded), in stream order.
+    pub data: Vec<(usize, usize)>,
+}
+
+/// Re-walk the HTTP/2 frames of one direction and collect decoded headers and
+/// DATA payload ranges per stream id. Streams are returned ordered by stream
+/// id. Undecodable header blocks are skipped silently.
+pub fn collect_streams(stream: &ByteStream) -> Vec<H2StreamView> {
+    use std::collections::BTreeMap;
+
+    let bytes = stream.bytes.as_slice();
+    let mut offset = if bytes.starts_with(CLIENT_PREFACE) {
+        CLIENT_PREFACE.len()
+    } else {
+        0
+    };
+    let mut decoder = HpackDecoder::new();
+    let mut pending: Option<(u32, Vec<u8>)> = None;
+    let mut map: BTreeMap<u32, H2StreamView> = BTreeMap::new();
+
+    while offset + 9 <= bytes.len() {
+        let length = ((bytes[offset] as usize) << 16)
+            | ((bytes[offset + 1] as usize) << 8)
+            | bytes[offset + 2] as usize;
+        let ftype = bytes[offset + 3];
+        let flags = bytes[offset + 4];
+        let streamid = (((bytes[offset + 5] & 0x7f) as u32) << 24)
+            | ((bytes[offset + 6] as u32) << 16)
+            | ((bytes[offset + 7] as u32) << 8)
+            | bytes[offset + 8] as u32;
+        let payload_start = offset + 9;
+        let Some(payload_end) = payload_start.checked_add(length).filter(|&e| e <= bytes.len())
+        else {
+            break;
+        };
+        let payload = &bytes[payload_start..payload_end];
+
+        if let Some((sid, mut block)) = pending.take() {
+            if ftype == FRAME_CONTINUATION && streamid == sid {
+                block.extend_from_slice(payload);
+                if flags & FLAG_END_HEADERS != 0 {
+                    let (hs, _) = decoder.decode_partial(&block);
+                    map.entry(sid)
+                        .or_insert_with(|| H2StreamView {
+                            streamid: sid,
+                            ..Default::default()
+                        })
+                        .headers
+                        .extend(hs);
+                } else {
+                    pending = Some((sid, block));
+                }
+                offset = payload_end;
+                continue;
+            }
+            let (hs, _) = decoder.decode_partial(&block);
+            map.entry(sid)
+                .or_insert_with(|| H2StreamView {
+                    streamid: sid,
+                    ..Default::default()
+                })
+                .headers
+                .extend(hs);
+        }
+
+        match ftype {
+            FRAME_DATA => {
+                let mut data_start = payload_start;
+                let mut data_end = payload_end;
+                if flags & FLAG_PADDED != 0 {
+                    if payload.is_empty() {
+                        data_end = data_start;
+                    } else {
+                        let pad = payload[0] as usize;
+                        if 1 + pad > payload.len() {
+                            data_end = data_start;
+                        } else {
+                            data_start = payload_start + 1;
+                            data_end = payload_end - pad;
+                        }
+                    }
+                }
+                if data_end > data_start {
+                    map.entry(streamid)
+                        .or_insert_with(|| H2StreamView {
+                            streamid,
+                            ..Default::default()
+                        })
+                        .data
+                        .push((data_start, data_end));
+                }
+            }
+            FRAME_HEADERS => {
+                if let Ok((s, e)) = strip_header_payload(ftype, flags, payload) {
+                    let block = payload[s..e].to_vec();
+                    if flags & FLAG_END_HEADERS != 0 {
+                        let (hs, _) = decoder.decode_partial(&block);
+                        map.entry(streamid)
+                            .or_insert_with(|| H2StreamView {
+                                streamid,
+                                ..Default::default()
+                            })
+                            .headers
+                            .extend(hs);
+                    } else {
+                        pending = Some((streamid, block));
+                    }
+                }
+            }
+            _ => {}
+        }
+        offset = payload_end;
+    }
+
+    if let Some((sid, block)) = pending {
+        let (hs, _) = decoder.decode_partial(&block);
+        map.entry(sid)
+            .or_insert_with(|| H2StreamView {
+                streamid: sid,
+                ..Default::default()
+            })
+            .headers
+            .extend(hs);
+    }
+
+    map.into_values().collect()
+}
+
 struct PendingHeaders {
     ftype: u8,
     flags: u8,

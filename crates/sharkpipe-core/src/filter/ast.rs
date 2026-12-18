@@ -7,12 +7,21 @@ use std::net::IpAddr;
 pub enum TokenKind {
     LParen,
     RParen,
+    LBracket,
+    RBracket,
     LBrace,
     RBrace,
     Comma,
+    Colon,
+    Minus,
+    /// `..` range separator inside a value set (`80..443`).
+    Range,
     Or,
     And,
     Not,
+    BitAnd,
+    BitOr,
+    BitXor,
     Eq,
     Ne,
     Lt,
@@ -25,7 +34,10 @@ pub enum TokenKind {
     In,
     Int(u64),
     Float(f64),
+    /// String literal that fits in UTF-8 (all `\xNN` escapes were < 0x80).
     Str(String),
+    /// String literal containing `\xNN` escapes >= 0x80; carried as raw bytes.
+    Bytes(Vec<u8>),
     Bool(bool),
     Ip(IpAddr),
     Mac(String),
@@ -44,12 +56,21 @@ pub enum Literal {
     Int(u64),
     Float(f64),
     Str(String),
+    /// Raw byte literal (from `\xNN` escapes or hex byte strings).
+    Bytes(Vec<u8>),
     Bool(bool),
     Ip(IpAddr),
     /// Lowercase-normalized MAC address.
     Mac(String),
-    /// Pre-compiled regex for `matches` / `~`.
+    /// Pre-compiled regex for `matches` / `~` (case-insensitive by default).
     Regex { re: Regex },
+}
+
+/// One entry of a value set: a single literal or an inclusive range `lo..hi`.
+#[derive(Debug, Clone)]
+pub enum SetItem {
+    Single(Literal),
+    Range(Literal, Literal),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,8 +105,48 @@ impl CmpOp {
 #[derive(Debug, Clone)]
 pub enum Operand {
     Literal(Literal),
-    Set(Vec<Literal>),
+    Set(Vec<SetItem>),
     Field(String),
+}
+
+/// Subscript / slice on a field:
+/// - `field[i]` — occurrence selector for multi-valued fields; for a single
+///   Str/Bytes field it selects the i-th char (Str) / byte (Bytes).
+/// - `field[start:stop]` — char slice (Str) / byte slice (Bytes). Bounds are
+///   clamped; negative values count from the end; omitted bounds mean 0 / len.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Slice {
+    Index(i64),
+    Range(Option<i64>, Option<i64>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FuncKind {
+    Len,
+    Upper,
+    Lower,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitOp {
+    And,
+    Or,
+    Xor,
+}
+
+/// Value-producing sub-expression (operand of a comparison or bitwise op).
+#[derive(Debug, Clone)]
+pub enum ValueExpr {
+    Field {
+        name: String,
+        slice: Option<Slice>,
+    },
+    Literal(Literal),
+    Bit(BitOp, Box<ValueExpr>, Box<ValueExpr>),
+    Func {
+        kind: FuncKind,
+        arg: Box<ValueExpr>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -97,9 +158,14 @@ pub enum Expr {
     Protocol(String),
     /// Bare field name: the field exists at least once in the packet.
     FieldExists(String),
+    /// Value expression used as a boolean predicate (non-zero/truthy).
+    Truthy(ValueExpr),
     Compare {
-        field: String,
+        lhs: ValueExpr,
         op: CmpOp,
-        operand: Operand,
+        rhs: Operand,
     },
+    /// `frame contains "..."` / `frame matches "..."`: search every field of
+    /// every layer (the packet model carries no raw frame buffer).
+    FrameSearch { op: CmpOp, rhs: Operand },
 }

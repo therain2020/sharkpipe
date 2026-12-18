@@ -1,5 +1,6 @@
 //! Parser for NSS SSLKEYLOGFILE format: `<LABEL> <hex client_random> <hex secret>`.
 
+use crate::rsa::RsaPrivateKey;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -17,6 +18,7 @@ pub struct KeyLogEntry {
 #[derive(Debug, Clone, Default)]
 pub struct KeyLog {
     entries: BTreeMap<Vec<u8>, KeyLogEntry>,
+    rsa_key: Option<RsaPrivateKey>,
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
@@ -70,8 +72,29 @@ impl KeyLog {
         log
     }
 
+    /// Parse keylog text and optionally attach an RSA private key (PEM, PKCS#1 or
+    /// unencrypted PKCS#8) used for RSA key-exchange handshakes. Either argument
+    /// may be None. Unparseable/encrypted keys are ignored.
+    pub fn parse_with_key(keylog: Option<&str>, rsa_key_pem: Option<&str>) -> KeyLog {
+        let mut log = match keylog {
+            Some(t) => KeyLog::parse(t),
+            None => KeyLog::default(),
+        };
+        if let Some(pem) = rsa_key_pem {
+            if let Some(k) = RsaPrivateKey::from_pem(pem) {
+                log.rsa_key = Some(k);
+            }
+        }
+        log
+    }
+
+    pub fn rsa_key(&self) -> Option<&RsaPrivateKey> {
+        self.rsa_key.as_ref()
+    }
+
+    /// True if there are no keylog entries and no RSA key attached.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.rsa_key.is_none()
     }
 
     pub fn len(&self) -> usize {

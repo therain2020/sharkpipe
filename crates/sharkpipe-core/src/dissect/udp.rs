@@ -1,7 +1,7 @@
 //! UDP dissection (header, checksum verification, flow tracking, app dispatch).
 
 use super::tcp::valid_transport_checksum;
-use super::{data, dhcp, dns, ntp, Ctx, PacketBuilder};
+use super::{data, dhcp, dns, dtls, ntp, quic, radius, snmp, wireguard, Ctx, PacketBuilder};
 use crate::flow::{Endpoint, IpAddrKey};
 use crate::types::{FieldValue, Severity};
 
@@ -146,6 +146,16 @@ pub fn dissect(
         dhcp::dissect(ctx, sub, payload_off, b);
     } else if is_port(&[123]) {
         ntp::dissect(ctx, sub, payload_off, b);
+    } else if is_port(&[443, 8443]) || quic::looks_like(payload) {
+        quic::dissect(ctx, sub, payload_off, b);
+    } else if is_port(&[1812, 1813, 1645, 1646, 3799]) {
+        radius::dissect(ctx, sub, payload_off, b);
+    } else if is_port(&[161, 162]) {
+        snmp::dissect(ctx, sub, payload_off, b);
+    } else if wireguard::looks_like(payload) {
+        wireguard::dissect(ctx, sub, payload_off, b);
+    } else if dtls::looks_like(payload) {
+        dtls::dissect(ctx, sub, payload_off, b);
     } else {
         data::dissect(ctx, sub, payload_off, b);
     }

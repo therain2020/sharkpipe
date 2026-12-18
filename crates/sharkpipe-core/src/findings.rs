@@ -67,6 +67,51 @@ pub fn detect_findings(frames: &[Packet], _flows: &FlowTable) -> Vec<Finding> {
         format!("{} retransmitted segment(s)", ids.len()),
     );
 
+    // TCP duplicate ACKs (M17)
+    let ids: Vec<u32> = frames
+        .iter()
+        .filter(|p| field_is_true(p, "tcp.analysis.duplicate_ack"))
+        .map(|p| p.meta.number)
+        .collect();
+    push(
+        &mut out,
+        "low",
+        "tcp_dup_ack",
+        "TCP duplicate ACKs",
+        &ids,
+        format!("{} duplicate ACK(s)", ids.len()),
+    );
+
+    // TCP out-of-order segments (M17)
+    let ids: Vec<u32> = frames
+        .iter()
+        .filter(|p| field_is_true(p, "tcp.analysis.out_of_order"))
+        .map(|p| p.meta.number)
+        .collect();
+    push(
+        &mut out,
+        "low",
+        "tcp_out_of_order",
+        "TCP out-of-order segments",
+        &ids,
+        format!("{} out-of-order segment(s)", ids.len()),
+    );
+
+    // TCP zero window advertised (M17)
+    let ids: Vec<u32> = frames
+        .iter()
+        .filter(|p| field_is_true(p, "tcp.analysis.zero_window"))
+        .map(|p| p.meta.number)
+        .collect();
+    push(
+        &mut out,
+        "medium",
+        "tcp_zero_window",
+        "TCP zero window advertised",
+        &ids,
+        format!("{} zero-window segment(s)", ids.len()),
+    );
+
     // TCP RST
     let ids: Vec<u32> = frames
         .iter()

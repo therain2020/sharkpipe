@@ -121,7 +121,10 @@ fn build_capture(segs: &[(bool, Vec<u8>)], keylog: Option<String>) -> Capture {
     Capture::from_raw_with_options(
         "tls-test".into(),
         raws,
-        &CaptureOptions { keylog },
+        &CaptureOptions {
+            keylog,
+            ..Default::default()
+        },
     )
 }
 
@@ -633,7 +636,9 @@ fn unsupported_cipher_suite_emits_note() {
     let cr = [0x66u8; 32];
     let sr = [0x77u8; 32];
     let ms = [0x88u8; 48];
-    let suite = 0xC013u16; // TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+    // TLS_DHE_RSA_WITH_AES_256_CBC_SHA — DHE key exchange is not implemented
+    // (CBC suites such as 0xC013 are supported since M16).
+    let suite = 0x0039u16;
 
     let ch = record(
         22,
@@ -666,7 +671,7 @@ fn unsupported_cipher_suite_emits_note() {
     assert!(
         f2.expert
             .iter()
-            .any(|e| e.message.contains("TLS cipher suite 0xc013 not supported for decryption")),
+            .any(|e| e.message.contains("TLS cipher suite 0x0039 not supported for decryption")),
     );
     assert!(!any_decrypted(&cap));
 }

@@ -15,6 +15,15 @@ use thiserror::Error;
 pub struct CaptureOptions {
     /// Contents of an SSLKEYLOGFILE used to decrypt TLS 1.2/1.3 streams.
     pub keylog: Option<String>,
+    /// PEM-encoded RSA private key for RSA key-exchange handshakes.
+    pub key: Option<String>,
+    /// Enable online reverse DNS resolution (non-deterministic, opt-in).
+    pub resolve: bool,
+    /// Schema-driven protocol definitions to apply to unknown (`data`) payloads.
+    pub schemas: Vec<crate::schema::ProtoSchema>,
+    /// Optional prefilter: when it references only L2–L4 fields, the stream
+    /// post-pass can be skipped at open time (lazy full re-dissection).
+    pub prefilter: Option<crate::filter::CompiledFilter>,
 }
 
 #[derive(Debug, Error)]
@@ -79,7 +88,16 @@ impl Capture {
         raw: Vec<RawFrame>,
         options: &CaptureOptions,
     ) -> Capture {
+        let keylog = {
+            let k = KeyLog::parse_with_key(options.keylog.as_deref(), options.key.as_deref());
+            if k.is_empty() {
+                None
+            } else {
+                Some(k)
+            }
+        };
         let mut state = DissectorState::default();
+        state.keylog = keylog.clone();
         let mut frames = Vec::with_capacity(raw.len());
         for r in &raw {
             frames.push(dissect_frame(&mut state, r));
@@ -97,12 +115,27 @@ impl Capture {
             }
         }
         let flows = state.flows;
-        let keylog = options
-            .keylog
-            .as_deref()
-            .map(KeyLog::parse)
-            .filter(|k| !k.is_empty());
-        dissect_streams(&mut frames, &flows, keylog.as_ref());
+        // Filter pushdown: when a prefilter is set and it only references
+        // L2–L4 fields (plus `frame.*` / `tcp.analysis.*`, all of which are
+        // filled by the per-frame pass or by `tcpstat::annotate` below —
+        // neither depends on the stream pass), the stream post-pass cannot
+        // change the filter result. Skip it: TCP application payloads stay as
+        // the `data` layers produced by the per-frame pass and no reassembled
+        // application layers are attached. The capture remains a valid
+        // Capture (invariants skip reassembled layers; none are present), and
+        // any filter referencing application fields yields empty results
+        // until a full (non-prefiltered) open.
+        let skip_streams = options
+            .prefilter
+            .as_ref()
+            .map(|f| f.analyze().is_l2_l4_only)
+            .unwrap_or(false);
+        if !skip_streams {
+            dissect_streams(&mut frames, &flows, keylog.as_ref());
+        }
+        crate::names::annotate(&mut frames, options);
+        crate::tcpstat::annotate(&mut frames, &flows);
+        crate::schema::annotate(&mut frames, options);
         let findings = detect_findings(&frames, &flows);
         let summary = summarize(&frames, &flows, &findings);
         let invariants = check_invariants(&frames, &flows);

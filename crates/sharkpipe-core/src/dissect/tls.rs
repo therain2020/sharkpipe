@@ -1,8 +1,8 @@
-use super::{data, Ctx, PacketBuilder};
+use super::{data, x509, Ctx, PacketBuilder};
 use crate::stream::{ByteStream, StreamEvent};
 use crate::types::{FieldValue, Severity};
 use md5::{Digest, Md5};
-use sharkpipe_tlsdecrypt::{AeadAlg, HashAlg};
+use sharkpipe_tlsdecrypt::{AeadAlg, HashAlg, MacAlg, RsaPrivateKey};
 
 const MAX_RECORD_LEN: usize = 18432;
 
@@ -728,6 +728,51 @@ struct PlainHsResult {
     client_hello: Option<ClientHelloInfo>,
     /// (info, stream offset after the ServerHello record end, completing frame)
     server_hello: Option<(ServerHelloInfo, usize, u32)>,
+    /// Body of the client's ClientKeyExchange handshake message (RSA kx), if any.
+    client_key_exchange: Option<Vec<u8>>,
+}
+
+/// Emit certificate fields (`tls.handshake.cert_*`) from a TLS Certificate handshake
+/// message body (first certificate) onto `ev`.
+fn emit_certificate_fields(ev: &mut StreamEvent, body: &[u8]) {
+    let Some(der) = x509::first_certificate_from_tls_message(body) else {
+        return;
+    };
+    let Some(ci) = x509::parse_certificate(der) else {
+        return;
+    };
+    if let Some(cn) = ci.subject_cn.as_deref() {
+        add_str_ev(ev, "tls.handshake.cert_subject", "Certificate Subject", cn);
+    } else if !ci.subject.is_empty() {
+        add_str_ev(ev, "tls.handshake.cert_subject", "Certificate Subject", &ci.subject);
+    }
+    if !ci.san.is_empty() {
+        add_str_ev(
+            ev,
+            "tls.handshake.cert_san",
+            "Certificate SAN",
+            &ci.san.join(","),
+        );
+    }
+    if !ci.issuer.is_empty() {
+        add_str_ev(ev, "tls.handshake.cert_issuer", "Certificate Issuer", &ci.issuer);
+    }
+    if !ci.not_before.is_empty() {
+        add_str_ev(
+            ev,
+            "tls.handshake.cert_not_before",
+            "Certificate Not Before",
+            &ci.not_before,
+        );
+    }
+    if !ci.not_after.is_empty() {
+        add_str_ev(
+            ev,
+            "tls.handshake.cert_not_after",
+            "Certificate Not After",
+            &ci.not_after,
+        );
+    }
 }
 
 fn emit_client_hello_fields(ev: &mut StreamEvent, info: &ClientHelloInfo) {
@@ -844,6 +889,7 @@ fn parse_plain_handshake(
     let mut res = PlainHsResult {
         client_hello: None,
         server_hello: None,
+        client_key_exchange: None,
     };
     let buf = &hs.buf;
     let mut pos = 0usize;
@@ -917,6 +963,16 @@ fn parse_plain_handshake(
                     ev.set_info("Server Hello");
                 }
             }
+            11 => {
+                emit_certificate_fields(&mut ev, body);
+                ev.set_info("Certificate");
+            }
+            16 => {
+                if res.client_key_exchange.is_none() {
+                    res.client_key_exchange = Some(body.to_vec());
+                }
+                ev.set_info(handshake_type_name(htype));
+            }
             _ => ev.set_info(handshake_type_name(htype)),
         }
         events.push(ev);
@@ -925,15 +981,67 @@ fn parse_plain_handshake(
     res
 }
 
-fn suite_spec(suite: u16) -> Option<(HashAlg, AeadAlg)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyExchange {
+    /// ECDHE/DHE-style: master secret only from keylog.
+    Other,
+    /// RSA key encapsulation: master secret derivable from the RSA private key.
+    Rsa,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SuiteMode {
+    Aead(AeadAlg),
+    Cbc { key_len: usize, mac: MacAlg },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SuiteInfo {
+    /// PRF hash (TLS 1.2 default SHA-256; SHA-384 for SHA384 suites).
+    prf: HashAlg,
+    kx: KeyExchange,
+    mode: SuiteMode,
+}
+
+fn suite_info(suite: u16) -> Option<SuiteInfo> {
+    let a = |prf, kx, alg| Some(SuiteInfo { prf, kx, mode: SuiteMode::Aead(alg) });
+    let c = |prf, kx, key_len, mac| Some(SuiteInfo { prf, kx, mode: SuiteMode::Cbc { key_len, mac } });
     match suite {
-        0x1301 => Some((HashAlg::Sha256, AeadAlg::Aes128Gcm)),
-        0x1302 => Some((HashAlg::Sha384, AeadAlg::Aes256Gcm)),
-        0x1303 => Some((HashAlg::Sha256, AeadAlg::ChaCha20Poly1305)),
-        0x009C | 0xC02B | 0xC02F => Some((HashAlg::Sha256, AeadAlg::Aes128Gcm)),
-        0x009D | 0xC02C | 0xC030 => Some((HashAlg::Sha384, AeadAlg::Aes256Gcm)),
-        0xCCA8 | 0xCCA9 => Some((HashAlg::Sha256, AeadAlg::ChaCha20Poly1305)),
+        // TLS 1.3
+        0x1301 => a(HashAlg::Sha256, KeyExchange::Other, AeadAlg::Aes128Gcm),
+        0x1302 => a(HashAlg::Sha384, KeyExchange::Other, AeadAlg::Aes256Gcm),
+        0x1303 => a(HashAlg::Sha256, KeyExchange::Other, AeadAlg::ChaCha20Poly1305),
+        // TLS 1.2 AEAD
+        0x009C => a(HashAlg::Sha256, KeyExchange::Rsa, AeadAlg::Aes128Gcm),
+        0x009D => a(HashAlg::Sha384, KeyExchange::Rsa, AeadAlg::Aes256Gcm),
+        0xC02B => a(HashAlg::Sha256, KeyExchange::Other, AeadAlg::Aes128Gcm),
+        0xC02C => a(HashAlg::Sha384, KeyExchange::Other, AeadAlg::Aes256Gcm),
+        0xC02F => a(HashAlg::Sha256, KeyExchange::Other, AeadAlg::Aes128Gcm),
+        0xC030 => a(HashAlg::Sha384, KeyExchange::Other, AeadAlg::Aes256Gcm),
+        0xCCA8 => a(HashAlg::Sha256, KeyExchange::Other, AeadAlg::ChaCha20Poly1305),
+        0xCCA9 => a(HashAlg::Sha256, KeyExchange::Other, AeadAlg::ChaCha20Poly1305),
+        // TLS 1.2 CBC, RSA key exchange
+        0x002F => c(HashAlg::Sha256, KeyExchange::Rsa, 16, MacAlg::Sha1),
+        0x0035 => c(HashAlg::Sha256, KeyExchange::Rsa, 32, MacAlg::Sha1),
+        0x003C => c(HashAlg::Sha256, KeyExchange::Rsa, 16, MacAlg::Sha256),
+        0x003D => c(HashAlg::Sha256, KeyExchange::Rsa, 32, MacAlg::Sha256),
+        // TLS 1.2 CBC, ECDHE
+        0xC013 => c(HashAlg::Sha256, KeyExchange::Other, 16, MacAlg::Sha1),
+        0xC014 => c(HashAlg::Sha256, KeyExchange::Other, 32, MacAlg::Sha1),
+        0xC023 => c(HashAlg::Sha256, KeyExchange::Other, 16, MacAlg::Sha256),
+        0xC024 => c(HashAlg::Sha384, KeyExchange::Other, 32, MacAlg::Sha384),
+        0xC027 => c(HashAlg::Sha256, KeyExchange::Other, 16, MacAlg::Sha256),
+        0xC028 => c(HashAlg::Sha384, KeyExchange::Other, 32, MacAlg::Sha384),
         _ => None,
+    }
+}
+
+/// AEAD-only suite lookup used by the TLS 1.3 path: (PRF hash, AEAD algorithm).
+fn suite_spec(suite: u16) -> Option<(HashAlg, AeadAlg)> {
+    let info = suite_info(suite)?;
+    match info.mode {
+        SuiteMode::Aead(alg) => Some((info.prf, alg)),
+        SuiteMode::Cbc { .. } => None,
     }
 }
 
@@ -979,6 +1087,9 @@ fn parse_inner_hs(buf: &mut Vec<u8>, ev: &mut StreamEvent, alpn: &mut Option<Str
                         }
                     }
                 }
+            }
+            11 => {
+                emit_certificate_fields(ev, body);
             }
             20 => finished = true,
             _ => {}
@@ -1097,15 +1208,13 @@ fn decrypt_tls12_dir(
     master_secret: &[u8],
     client_random: &[u8],
     server_random: &[u8],
-    suite: u16,
+    hash: HashAlg,
+    derive_alg: AeadAlg,
     is_client: bool,
     events: &mut Vec<StreamEvent>,
     plain: &mut ByteStream,
     alpn: &mut Option<String>,
 ) {
-    let Some((hash, derive_alg)) = suite_spec(suite) else {
-        return;
-    };
     let (key, iv) = sharkpipe_tlsdecrypt::derive_tls12_key_iv(
         hash,
         derive_alg,
@@ -1171,9 +1280,7 @@ fn decrypt_tls12_dir(
         aad.push((rec.version >> 8) as u8);
         aad.push(rec.version as u8);
         aad.extend_from_slice(&(pt_len as u16).to_be_bytes());
-        let Some((_, open_alg)) = suite_spec(suite) else {
-            return;
-        };
+        let open_alg = derive_alg;
         let opened = open_alg.open(&key, &nonce, &aad, ct);
         seq += 1;
         let Some(pt) = opened else {
@@ -1209,6 +1316,131 @@ fn decrypt_tls12_dir(
     }
 }
 
+/// Decrypt a TLS 1.1/1.2 CBC application/handshake stream direction
+/// (MAC-then-encrypt, explicit IV in each record).
+#[allow(clippy::too_many_arguments)]
+fn decrypt_tls12_cbc_dir(
+    recs: &[Rec],
+    master_secret: &[u8],
+    client_random: &[u8],
+    server_random: &[u8],
+    prf: HashAlg,
+    key_len: usize,
+    mac: MacAlg,
+    is_client: bool,
+    events: &mut Vec<StreamEvent>,
+    plain: &mut ByteStream,
+    alpn: &mut Option<String>,
+) {
+    let (mac_key, key) = sharkpipe_tlsdecrypt::derive_tls12_cbc_keys(
+        prf,
+        key_len,
+        mac.len(),
+        master_secret,
+        client_random,
+        server_random,
+        is_client,
+    );
+    let mut ccs = false;
+    let mut seq: u64 = 0;
+    let mut inner_hs: Vec<u8> = Vec::new();
+    for rec in recs {
+        if !ccs {
+            if rec.ctype == 20 {
+                ccs = true;
+            }
+            continue;
+        }
+        if rec.ctype == 20 {
+            continue;
+        }
+        if !matches!(rec.ctype, 21 | 22 | 23) {
+            continue;
+        }
+        let opened = sharkpipe_tlsdecrypt::cbc::tls_cbc_decrypt(
+            mac,
+            &mac_key,
+            &key,
+            seq,
+            rec.ctype,
+            rec.version,
+            rec.payload,
+        );
+        seq += 1;
+        let Some(pt) = opened else {
+            events[rec.ev].expert(
+                Severity::Warn,
+                "Decryption",
+                "TLS record decryption failed",
+            );
+            continue;
+        };
+        events[rec.ev].field(
+            "tls.decrypted",
+            "Decrypted",
+            FieldValue::Bool(true),
+            "true",
+        );
+        match rec.ctype {
+            23 => {
+                events[rec.ev].field(
+                    "tls.app_data.len",
+                    "Application Data Length",
+                    FieldValue::U64(pt.len() as u64),
+                    pt.len().to_string(),
+                );
+                plain.push(rec.frame, &pt);
+            }
+            22 => {
+                inner_hs.extend_from_slice(&pt);
+                parse_inner_hs(&mut inner_hs, &mut events[rec.ev], alpn);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Recover the TLS 1.2 master secret from an RSA-key-exchange ClientKeyExchange
+/// message body using the server's RSA private key:
+/// premaster = RSA_decrypt(body), master = PRF(premaster, "master secret", cr || sr).
+fn rsa_master_secret(
+    rsa: &RsaPrivateKey,
+    cke_body: &[u8],
+    prf: HashAlg,
+    client_random: &[u8],
+    server_random: &[u8],
+) -> Option<Vec<u8>> {
+    let k = rsa.modulus_len();
+    // TLS 1.1/1.2: body is exactly the RSA ciphertext (modulus length); TLS 1.0 (and
+    // some test vectors) prefix a 2-byte length. Accept both.
+    let ct: &[u8] = if cke_body.len() == k {
+        cke_body
+    } else if cke_body.len() > 2 {
+        let l = u16::from_be_bytes([cke_body[0], cke_body[1]]) as usize;
+        if l + 2 == cke_body.len() && l > 0 {
+            &cke_body[2..]
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    let premaster = rsa.decrypt_pkcs1_v15(ct)?;
+    if premaster.len() != 48 {
+        return None;
+    }
+    let mut seed = Vec::with_capacity(client_random.len() + server_random.len());
+    seed.extend_from_slice(client_random);
+    seed.extend_from_slice(server_random);
+    Some(sharkpipe_tlsdecrypt::tls12_prf(
+        prf,
+        &premaster,
+        b"master secret",
+        &seed,
+        48,
+    ))
+}
+
 /// Stream-level TLS record/handshake dissection with optional keylog decryption.
 pub fn dissect_stream(
     c2s: &ByteStream,
@@ -1240,73 +1472,164 @@ pub fn dissect_stream(
     if let (Some(kl), Some(ch), Some((sh, sh_end, sh_frame))) =
         (keylog, &c_res.client_hello, &s_res.server_hello)
     {
-        if let Some(entry) = kl.get(&ch.random) {
-            let suite = sh.cipher_suite;
-            if suite_spec(suite).is_none() {
-                let mut ev = StreamEvent::new(*sh_frame, "tls", "Transport Layer Security");
-                ev.expert(
-                    Severity::Note,
-                    "Protocol",
-                    &format!(
-                        "TLS cipher suite {} not supported for decryption",
-                        hex_u16(suite)
-                    ),
-                );
-                ev.set_info("TLS");
-                events.push(ev);
-            } else if sh.chosen_version == 0x0304 {
-                let mut pc2s = ByteStream::new();
-                let mut ps2c = ByteStream::new();
-                decrypt_tls13_dir(
-                    &c2s_recs,
-                    *sh_end,
-                    entry.client_handshake_secret.as_deref(),
-                    entry.client_traffic_secret_0.as_deref(),
-                    suite,
-                    &mut events,
-                    &mut pc2s,
-                    &mut alpn,
-                );
-                decrypt_tls13_dir(
-                    &s2c_recs,
-                    *sh_end,
-                    entry.server_handshake_secret.as_deref(),
-                    entry.server_traffic_secret_0.as_deref(),
-                    suite,
-                    &mut events,
-                    &mut ps2c,
-                    &mut alpn,
-                );
-                if !pc2s.is_empty() || !ps2c.is_empty() {
-                    plaintext = Some((pc2s, ps2c));
+        let suite = sh.cipher_suite;
+        let entry = kl.get(&ch.random);
+        match suite_info(suite) {
+            None => {
+                if entry.is_some() {
+                    let mut ev = StreamEvent::new(*sh_frame, "tls", "Transport Layer Security");
+                    ev.expert(
+                        Severity::Note,
+                        "Protocol",
+                        &format!(
+                            "TLS cipher suite {} not supported for decryption",
+                            hex_u16(suite)
+                        ),
+                    );
+                    ev.set_info("TLS");
+                    events.push(ev);
                 }
-            } else if let Some(ms) = entry.master_secret.as_deref() {
-                let mut pc2s = ByteStream::new();
-                let mut ps2c = ByteStream::new();
-                decrypt_tls12_dir(
-                    &c2s_recs,
-                    ms,
-                    &ch.random,
-                    &sh.random,
-                    suite,
-                    true,
-                    &mut events,
-                    &mut pc2s,
-                    &mut alpn,
-                );
-                decrypt_tls12_dir(
-                    &s2c_recs,
-                    ms,
-                    &ch.random,
-                    &sh.random,
-                    suite,
-                    false,
-                    &mut events,
-                    &mut ps2c,
-                    &mut alpn,
-                );
-                if !pc2s.is_empty() || !ps2c.is_empty() {
-                    plaintext = Some((pc2s, ps2c));
+            }
+            Some(si) => {
+                if sh.chosen_version == 0x0304 {
+                    if let Some(entry) = entry {
+                        let mut pc2s = ByteStream::new();
+                        let mut ps2c = ByteStream::new();
+                        decrypt_tls13_dir(
+                            &c2s_recs,
+                            *sh_end,
+                            entry.client_handshake_secret.as_deref(),
+                            entry.client_traffic_secret_0.as_deref(),
+                            suite,
+                            &mut events,
+                            &mut pc2s,
+                            &mut alpn,
+                        );
+                        decrypt_tls13_dir(
+                            &s2c_recs,
+                            *sh_end,
+                            entry.server_handshake_secret.as_deref(),
+                            entry.server_traffic_secret_0.as_deref(),
+                            suite,
+                            &mut events,
+                            &mut ps2c,
+                            &mut alpn,
+                        );
+                        if !pc2s.is_empty() || !ps2c.is_empty() {
+                            plaintext = Some((pc2s, ps2c));
+                        }
+                    }
+                } else {
+                    // TLS 1.2 (and earlier): master secret from keylog, or via RSA kx.
+                    let mut ms: Option<Vec<u8>> =
+                        entry.and_then(|e| e.master_secret.clone());
+                    if ms.is_none() && si.kx == KeyExchange::Rsa {
+                        match kl.rsa_key() {
+                            Some(rsa) => {
+                                if let Some(cke) = c_res.client_key_exchange.as_deref() {
+                                    ms = rsa_master_secret(
+                                        rsa,
+                                        cke,
+                                        si.prf,
+                                        &ch.random,
+                                        &sh.random,
+                                    );
+                                }
+                            }
+                            None => {
+                                let mut ev = StreamEvent::new(
+                                    *sh_frame,
+                                    "tls",
+                                    "Transport Layer Security",
+                                );
+                                ev.expert(
+                                    Severity::Note,
+                                    "Protocol",
+                                    "RSA key exchange requires server private key (open key=...)",
+                                );
+                                ev.set_info("TLS");
+                                events.push(ev);
+                            }
+                        }
+                    }
+                    if let Some(ms) = ms.as_deref() {
+                        let mut pc2s = ByteStream::new();
+                        let mut ps2c = ByteStream::new();
+                        match si.mode {
+                            SuiteMode::Aead(alg) => {
+                                decrypt_tls12_dir(
+                                    &c2s_recs,
+                                    ms,
+                                    &ch.random,
+                                    &sh.random,
+                                    si.prf,
+                                    alg,
+                                    true,
+                                    &mut events,
+                                    &mut pc2s,
+                                    &mut alpn,
+                                );
+                                decrypt_tls12_dir(
+                                    &s2c_recs,
+                                    ms,
+                                    &ch.random,
+                                    &sh.random,
+                                    si.prf,
+                                    alg,
+                                    false,
+                                    &mut events,
+                                    &mut ps2c,
+                                    &mut alpn,
+                                );
+                            }
+                            SuiteMode::Cbc { key_len, mac } => {
+                                if sh.chosen_version >= 0x0302 {
+                                    decrypt_tls12_cbc_dir(
+                                        &c2s_recs,
+                                        ms,
+                                        &ch.random,
+                                        &sh.random,
+                                        si.prf,
+                                        key_len,
+                                        mac,
+                                        true,
+                                        &mut events,
+                                        &mut pc2s,
+                                        &mut alpn,
+                                    );
+                                    decrypt_tls12_cbc_dir(
+                                        &s2c_recs,
+                                        ms,
+                                        &ch.random,
+                                        &sh.random,
+                                        si.prf,
+                                        key_len,
+                                        mac,
+                                        false,
+                                        &mut events,
+                                        &mut ps2c,
+                                        &mut alpn,
+                                    );
+                                } else {
+                                    let mut ev = StreamEvent::new(
+                                        *sh_frame,
+                                        "tls",
+                                        "Transport Layer Security",
+                                    );
+                                    ev.expert(
+                                        Severity::Note,
+                                        "Protocol",
+                                        "TLS 1.0 CBC decryption not supported",
+                                    );
+                                    ev.set_info("TLS");
+                                    events.push(ev);
+                                }
+                            }
+                        }
+                        if !pc2s.is_empty() || !ps2c.is_empty() {
+                            plaintext = Some((pc2s, ps2c));
+                        }
+                    }
                 }
             }
         }

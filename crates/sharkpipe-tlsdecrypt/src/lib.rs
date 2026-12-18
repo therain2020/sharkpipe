@@ -1,9 +1,11 @@
 //! Zero-dependency TLS 1.2/1.3 record decryption from SSLKEYLOGFILE secrets.
 //!
-//! All cryptographic primitives (SHA-2, HMAC, HKDF, AES-GCM, ChaCha20-Poly1305)
-//! are implemented in this crate from scratch.
+//! All cryptographic primitives (SHA-1, SHA-2, HMAC, HKDF, AES-CBC, AES-GCM,
+//! ChaCha20-Poly1305, bigint/RSA) are implemented in this crate from scratch.
 
 pub mod aes;
+pub mod bigint;
+pub mod cbc;
 pub mod chacha20;
 pub mod gcm;
 pub mod hkdf;
@@ -11,12 +13,16 @@ pub mod hmac;
 pub mod keylog;
 pub mod poly1305;
 pub mod prf;
+pub mod rsa;
+pub mod sha1;
 pub mod sha2;
 
+pub use cbc::MacAlg;
 pub use hkdf::{hkdf_expand, hkdf_expand_label, hkdf_extract, tls13_key_iv};
-pub use hmac::hmac;
+pub use hmac::{hmac, hmac_sha1};
 pub use keylog::{KeyLog, KeyLogEntry};
-pub use prf::{derive_tls12_key_iv, tls12_key_block, tls12_prf};
+pub use prf::{derive_tls12_cbc_keys, derive_tls12_key_iv, tls12_key_block, tls12_prf};
+pub use rsa::RsaPrivateKey;
 pub use sha2::{sha256, sha384};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

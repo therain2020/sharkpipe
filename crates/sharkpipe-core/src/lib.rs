@@ -9,9 +9,12 @@ pub mod filter;
 pub mod findings;
 pub mod flow;
 pub mod invariants;
+pub mod names;
 pub mod pcap;
+pub mod schema;
 pub mod stream;
 pub mod summary;
+pub mod tcpstat;
 pub mod types;
 
 pub use capture::{Capture, CaptureError, CaptureOptions};

@@ -6,24 +6,68 @@ use crate::types::{
 use std::collections::HashMap;
 
 pub mod arp;
+pub mod ber;
 pub mod data;
 pub mod dhcp;
 pub mod dns;
+pub mod dtls;
 pub mod eth;
 pub mod frag;
+pub mod grpc;
+pub mod h3;
 pub mod http;
 pub mod http2;
 pub mod icmp;
 pub mod ipv4;
 pub mod ipv6;
 pub mod mqtt;
+pub mod mysql;
 pub mod ntp;
+pub mod pgsql;
+pub mod protobuf;
+pub mod qpack;
+pub mod quic;
+pub mod radius;
+pub mod redis;
+pub mod smb2;
 pub mod smtp;
+pub mod snmp;
 pub mod ssh;
 pub mod tcp;
 pub mod tls;
 pub mod udp;
 pub mod websocket;
+pub mod wireguard;
+pub mod x509;
+
+#[derive(Default)]
+pub struct ExtMap {
+    map: HashMap<&'static str, Box<dyn std::any::Any>>,
+}
+
+impl std::fmt::Debug for ExtMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ExtMap({} entries)", self.map.len())
+    }
+}
+
+impl ExtMap {
+    pub fn get_or_default_mut<T: Default + 'static>(&mut self, key: &'static str) -> &mut T {
+        self.map
+            .entry(key)
+            .or_insert_with(|| Box::new(T::default()))
+            .downcast_mut::<T>()
+            .expect("ExtMap type mismatch")
+    }
+
+    pub fn get<T: 'static>(&self, key: &'static str) -> Option<&T> {
+        self.map.get(key).and_then(|b| b.downcast_ref::<T>())
+    }
+
+    pub fn remove(&mut self, key: &'static str) {
+        self.map.remove(key);
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct DissectorState {
@@ -39,6 +83,11 @@ pub struct DissectorState {
     pub frag_v4: HashMap<([u8; 4], [u8; 4], u16, u8), frag::FragBuf>,
     /// IPv6 fragment reassembly buffers: (src, dst, fragment identification).
     pub frag_v6: HashMap<([u8; 16], [u8; 16], u32), frag::FragBuf>,
+    /// Keylog + RSA key parsed from CaptureOptions, for per-frame dissectors
+    /// that need decryption keys (e.g. QUIC).
+    pub keylog: Option<sharkpipe_tlsdecrypt::KeyLog>,
+    /// Per-module persistent dissection state (e.g. QUIC connections).
+    pub ext: ExtMap,
 }
 
 /// An expert note queued for an earlier frame.
