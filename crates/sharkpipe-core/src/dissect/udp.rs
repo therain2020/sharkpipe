@@ -1,7 +1,10 @@
 //! UDP dissection (header, checksum verification, flow tracking, app dispatch).
 
 use super::tcp::valid_transport_checksum;
-use super::{data, dhcp, dns, dtls, ntp, quic, radius, snmp, wireguard, Ctx, PacketBuilder};
+use super::{
+    data, dhcp, dhcpv6, dns, dtls, kerberos, ntp, quic, radius, rtp, sip, snmp, wireguard, Ctx,
+    PacketBuilder,
+};
 use crate::flow::{Endpoint, IpAddrKey};
 use crate::types::{FieldValue, Severity};
 
@@ -152,10 +155,18 @@ pub fn dissect(
         radius::dissect(ctx, sub, payload_off, b);
     } else if is_port(&[161, 162]) {
         snmp::dissect(ctx, sub, payload_off, b);
+    } else if is_port(&[546, 547]) {
+        dhcpv6::dissect(ctx, sub, payload_off, b);
+    } else if is_port(&[5060]) {
+        sip::dissect(ctx, sub, payload_off, b);
+    } else if is_port(&[88]) {
+        kerberos::dissect(ctx, sub, payload_off, b);
     } else if wireguard::looks_like(payload) {
         wireguard::dissect(ctx, sub, payload_off, b);
     } else if dtls::looks_like(payload) {
         dtls::dissect(ctx, sub, payload_off, b);
+    } else if rtp::looks_like(srcport, dstport, payload) {
+        rtp::dissect(ctx, sub, payload_off, b);
     } else {
         data::dissect(ctx, sub, payload_off, b);
     }

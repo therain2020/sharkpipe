@@ -1,0 +1,67 @@
+{
+  "name": "coap",
+  "label": "Constrained Application Protocol",
+  "match": {"ports": [5683], "proto": "udp"},
+  "fields": [
+    {
+      "name": "coap.message",
+      "label": "CoAP Message",
+      "type": "block",
+      "offset": 0,
+      "fields": [
+        {
+          "name": "coap.version",
+          "label": "Version",
+          "type": "u8",
+          "offset": 0,
+          "mask": "0xc0",
+          "shift": 6
+        },
+        {
+          "name": "coap.type",
+          "label": "Type",
+          "type": "u8",
+          "offset": 0,
+          "mask": "0x30",
+          "shift": 4,
+          "enum_map": {"0": "CON", "1": "NON", "2": "ACK", "3": "RST"}
+        },
+        {
+          "name": "coap.token_length",
+          "label": "Token Length",
+          "type": "u8",
+          "offset": 0,
+          "mask": "0x0f"
+        },
+        {
+          "name": "coap.code",
+          "label": "Code",
+          "type": "u8",
+          "offset": 1
+        },
+        {
+          "name": "coap.message_id",
+          "label": "Message ID",
+          "type": "u16",
+          "offset": 2,
+          "endian": "big"
+        },
+        {
+          "name": "coap.token",
+          "label": "Token",
+          "type": "bytes",
+          "length_from": "coap.token_length"
+        },
+        {
+          "name": "coap.option.number",
+          "label": "Option Number",
+          "type": "tlv_delta",
+          "value_field": "coap.option.value",
+          "value_type": "str",
+          "payload_field": "coap.payload",
+          "payload_type": "str"
+        }
+      ]
+    }
+  ]
+}

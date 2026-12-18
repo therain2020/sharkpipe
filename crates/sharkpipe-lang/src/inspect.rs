@@ -14,6 +14,8 @@ pub fn inspect(topic: Option<&str>) -> Result<String, LangError> {
         Some("stats") => Ok(stats_text()),
         Some("names") => Ok(names_text()),
         Some("schema") => Ok(schema_text()),
+        Some("ddl") => Ok(ddl_text()),
+        Some("asn1") => Ok(asn1_text()),
         Some("evidence") => Ok(evidence_text()),
         Some("output-schema") => Ok(output_schema_text()),
         Some("limits") => Ok(limits_text()),
@@ -39,6 +41,8 @@ fn topics_text() -> String {
         "stats - flow/endpoint/timeline metrics (stats, endpoints, timeline)",
         "names - name resolution fields (ip.*.resolved/scope, vendor, services, cert_*)",
         "schema - JSON protocol schema format and define(schema=...)",
+        "ddl - DDL v2 extensions (if/switch/length_from/count_from/enum_map/bits/block/tlv_delta)",
+        "asn1 - ASN.1 module subset + BER named decoding (LDAP, SNMPv3, Kerberos)",
         "evidence - show ranges/raw and findings evidence",
         "output-schema - shape of the Output JSON returned by eval",
         "limits - row, value and buffer limits",
@@ -194,6 +198,46 @@ Example: define(schema="{\"name\":\"myproto\",\"match\":{\"ports\":[9999],\"prot
          | open("cap.pcapng") | filter("myproto.type == 1") | select(frame, myproto.type)
 Note: define(...) before open applies to that open; define(...) with a capture already open re-dissects
 its raw frames and re-applies the current filter. undo() reverts both the schema and the capture."#;
+    text.to_string()
+}
+
+fn ddl_text() -> String {
+    let text = r#"DDL v2 — protocol description language (backward compatible with the v1 schema format above).
+Additional optional keys on schema fields:
+  "if": {"field": "<earlier field>", "op": "eq"|"ne"|"exists", "value": <number|string|bool>}
+      emit/consume the field only when the condition holds against an earlier decoded field.
+  "type": "switch", "switch_on": "<earlier field>", "cases": {"<value>": {"fields": [...]}},
+      optional "default": {"fields": [...]}
+      value dispatch: decode the matching case's nested field list; nested offsets are relative
+      to the block start (a missing offset continues the cursor).
+  "length_from": "<earlier field>"   size from an earlier numeric field (bytes/ascii/utf8/hex)
+  "count_from": "<earlier field>"    repeat count from an earlier numeric field (fixed-size arrays)
+  "enum_map": {"0": "Label", ...}    integer fields: numeric value kept, display becomes the label
+  "bits": [{"name": "flag", "lsb": 0, "len": 1}, ...]
+      integer bitfields: emits additional fields "<field.name>.<bitname>"
+  "type": "block", "fields": [...]   nested composite block decoded at the current offset
+  "shift": <n>                       integer fields: right-shift after mask (extract nibbles/bit groups)
+  "type": "tlv_delta"                CoAP-style 4-bit delta/length option stream with 13/14 extension
+      bytes and a 0xFF payload marker; keys: value_field, value_type, payload_field?, payload_type?
+Bounds: length_from/count_from honour the same caps as size/count (65535 / 1024); truncated input
+stops gracefully. Built-in examples: schemas/coap.json (UDP 5683 CoAP), schemas/example_ddl_v2.json.
+Usage: define(schema="schemas/coap.json") | open("cap.pcapng") | filter("coap.code == 1")"#;
+    text.to_string()
+}
+
+fn asn1_text() -> String {
+    let text = r#"ASN.1 module subset + BER named decoding:
+  Supported: -- comments; module header (`X DEFINITIONS IMPLICIT TAGS ::= BEGIN ... END`) or bare
+    assignments; SEQUENCE / SET / CHOICE; SEQUENCE OF / SET OF; INTEGER, BOOLEAN, OCTET STRING,
+    OBJECT IDENTIFIER, ENUMERATED, BIT STRING, NULL; OPTIONAL / DEFAULT; type references;
+    [APPLICATION n] / [CONTEXT n] / [n] with EXPLICIT/IMPLICIT tagging. Constraints are skipped;
+    IMPORTS/EXPORTS and value assignments are ignored. Decoding caps: list 256, depth 16.
+  Protocols driven by it:
+    ldap      (TCP 389,  ldap.*)   message_id/protocol_op/result_code/name/base_object/version
+    snmp v3   (UDP 161/162)        snmp.msg_id/msg_max_size/msg_flags/msg_security_model/
+                                   msg_user_name/msg_auth_params/msg_priv_params (encrypted PDU → Note)
+    kerberos  (UDP/TCP 88, kerberos.*) msg_type/realm/cname/sname/error_code
+  Fields: inspect("fields:ldap"), inspect("fields:snmp"), inspect("fields:kerberos")."#;
     text.to_string()
 }
 

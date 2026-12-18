@@ -2,7 +2,8 @@ use super::{data, x509, Ctx, PacketBuilder};
 use crate::stream::{ByteStream, StreamEvent};
 use crate::types::{FieldValue, Severity};
 use md5::{Digest, Md5};
-use sharkpipe_tlsdecrypt::{AeadAlg, HashAlg, MacAlg, RsaPrivateKey};
+use sharkpipe_tlsdecrypt::md5::hmac_md5;
+use sharkpipe_tlsdecrypt::{hmac_sha1, AeadAlg, HashAlg, MacAlg, RsaPrivateKey};
 
 const MAX_RECORD_LEN: usize = 18432;
 
@@ -1316,31 +1317,195 @@ fn decrypt_tls12_dir(
     }
 }
 
-/// Decrypt a TLS 1.1/1.2 CBC application/handshake stream direction
-/// (MAC-then-encrypt, explicit IV in each record).
+/// P_hash(secret, seed) with HMAC-MD5, for the TLS 1.0/1.1 PRF.
+fn p_hash_md5(secret: &[u8], seed: &[u8], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len + 16);
+    let mut a = hmac_md5(secret, seed).to_vec();
+    while out.len() < len {
+        let mut msg = Vec::with_capacity(a.len() + seed.len());
+        msg.extend_from_slice(&a);
+        msg.extend_from_slice(seed);
+        out.extend_from_slice(&hmac_md5(secret, &msg));
+        a = hmac_md5(secret, &a).to_vec();
+    }
+    out.truncate(len);
+    out
+}
+
+/// P_hash(secret, seed) with HMAC-SHA1, for the TLS 1.0/1.1 PRF.
+fn p_hash_sha1(secret: &[u8], seed: &[u8], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len + 20);
+    let mut a = hmac_sha1(secret, seed);
+    while out.len() < len {
+        let mut msg = Vec::with_capacity(a.len() + seed.len());
+        msg.extend_from_slice(&a);
+        msg.extend_from_slice(seed);
+        out.extend_from_slice(&hmac_sha1(secret, &msg));
+        a = hmac_sha1(secret, &a);
+    }
+    out.truncate(len);
+    out
+}
+
+/// TLS 1.0 / 1.1 PRF (RFC 2246 section 5): P_MD5(S1, ...) XOR P_SHA1(S2, ...),
+/// where S1 is the first half of the secret and S2 the second half (overlapping
+/// by one byte for odd lengths).
+fn tls10_prf(secret: &[u8], label: &[u8], seed: &[u8], len: usize) -> Vec<u8> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut label_seed = Vec::with_capacity(label.len() + seed.len());
+    label_seed.extend_from_slice(label);
+    label_seed.extend_from_slice(seed);
+    let half = (secret.len() + 1) / 2;
+    let s1 = &secret[..half];
+    let s2 = &secret[secret.len() - half..];
+    let m = p_hash_md5(s1, &label_seed, len);
+    let s = p_hash_sha1(s2, &label_seed, len);
+    m.iter().zip(s.iter()).map(|(a, b)| a ^ b).collect()
+}
+
+/// TLS 1.0 key block (RFC 2246 section 6.3): includes fixed write IVs.
+/// Returns (write_mac_key, write_key, write_iv).
 #[allow(clippy::too_many_arguments)]
-fn decrypt_tls12_cbc_dir(
-    recs: &[Rec],
+fn derive_tls10_cbc_keys(
+    key_len: usize,
+    mac_len: usize,
     master_secret: &[u8],
     client_random: &[u8],
     server_random: &[u8],
-    prf: HashAlg,
-    key_len: usize,
-    mac: MacAlg,
     is_client: bool,
+) -> (Vec<u8>, Vec<u8>, [u8; 16]) {
+    let mut seed = Vec::with_capacity(server_random.len() + client_random.len());
+    seed.extend_from_slice(server_random);
+    seed.extend_from_slice(client_random);
+    let kb = tls10_prf(
+        master_secret,
+        b"key expansion",
+        &seed,
+        2 * mac_len + 2 * key_len + 32,
+    );
+    // client_write_MAC_secret || server_write_MAC_secret ||
+    // client_write_key || server_write_key ||
+    // client_write_IV || server_write_IV
+    let (mac_off, key_off, iv_off) = if is_client {
+        (0, 2 * mac_len, 2 * mac_len + 2 * key_len)
+    } else {
+        (mac_len, 2 * mac_len + key_len, 2 * mac_len + 2 * key_len + 16)
+    };
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(&kb[iv_off..iv_off + 16]);
+    (
+        kb[mac_off..mac_off + mac_len].to_vec(),
+        kb[key_off..key_off + key_len].to_vec(),
+        iv,
+    )
+}
+
+/// TLS 1.1 key block (RFC 4346 section 6.3): no fixed write IVs in the key
+/// block (each record carries an explicit IV). Returns (write_mac_key, write_key).
+#[allow(clippy::too_many_arguments)]
+fn derive_tls11_cbc_keys(
+    key_len: usize,
+    mac_len: usize,
+    master_secret: &[u8],
+    client_random: &[u8],
+    server_random: &[u8],
+    is_client: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut seed = Vec::with_capacity(server_random.len() + client_random.len());
+    seed.extend_from_slice(server_random);
+    seed.extend_from_slice(client_random);
+    let kb = tls10_prf(
+        master_secret,
+        b"key expansion",
+        &seed,
+        2 * mac_len + 2 * key_len,
+    );
+    let (mac_off, key_off) = if is_client {
+        (0, 2 * mac_len)
+    } else {
+        (mac_len, 2 * mac_len + key_len)
+    };
+    (
+        kb[mac_off..mac_off + mac_len].to_vec(),
+        kb[key_off..key_off + key_len].to_vec(),
+    )
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut d = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        d |= x ^ y;
+    }
+    d == 0
+}
+
+/// Decrypt one TLS 1.0 CBC record payload (implicit IV: `payload` is ciphertext
+/// only; `iv` chains to the record's last ciphertext block for the next record).
+/// Verifies padding and MAC; returns the plaintext fragment on success.
+#[allow(clippy::too_many_arguments)]
+fn tls10_cbc_decrypt(
+    mac: MacAlg,
+    mac_key: &[u8],
+    key: &[u8],
+    iv: &mut [u8; 16],
+    seq: u64,
+    ctype: u8,
+    version: u16,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    if payload.is_empty() || payload.len() % 16 != 0 {
+        return None;
+    }
+    let mut pt = sharkpipe_tlsdecrypt::cbc::aes_cbc_decrypt(key, iv, payload)?;
+    // Chain: next record's IV is this record's last ciphertext block.
+    iv.copy_from_slice(&payload[payload.len() - 16..]);
+    if pt.is_empty() {
+        return None;
+    }
+    let pad = *pt.last().unwrap() as usize;
+    if pad + 1 > pt.len() {
+        return None;
+    }
+    let pad_start = pt.len() - (pad + 1);
+    if pt[pad_start..].iter().any(|&b| b as usize != pad) {
+        return None;
+    }
+    pt.truncate(pad_start);
+    let mac_len = mac.len();
+    if pt.len() < mac_len {
+        return None;
+    }
+    let content_len = pt.len() - mac_len;
+    let (content, given_mac) = pt.split_at(content_len);
+    let expected = sharkpipe_tlsdecrypt::cbc::tls_cbc_mac(
+        mac, mac_key, seq, ctype, version, content,
+    );
+    if !ct_eq(&expected, given_mac) {
+        return None;
+    }
+    Some(content.to_vec())
+}
+
+/// Decrypt a CBC application/handshake stream direction with already-derived
+/// write keys. TLS 1.1/1.2 use an explicit IV per record; TLS 1.0 chains the
+/// implicit IV from the previous record's last ciphertext block.
+#[allow(clippy::too_many_arguments)]
+fn decrypt_cbc_dir_keys(
+    recs: &[Rec],
+    mac_key: &[u8],
+    key: &[u8],
+    mac: MacAlg,
+    explicit_iv: bool,
+    mut chain_iv: [u8; 16],
     events: &mut Vec<StreamEvent>,
     plain: &mut ByteStream,
     alpn: &mut Option<String>,
 ) {
-    let (mac_key, key) = sharkpipe_tlsdecrypt::derive_tls12_cbc_keys(
-        prf,
-        key_len,
-        mac.len(),
-        master_secret,
-        client_random,
-        server_random,
-        is_client,
-    );
     let mut ccs = false;
     let mut seq: u64 = 0;
     let mut inner_hs: Vec<u8> = Vec::new();
@@ -1357,15 +1522,28 @@ fn decrypt_tls12_cbc_dir(
         if !matches!(rec.ctype, 21 | 22 | 23) {
             continue;
         }
-        let opened = sharkpipe_tlsdecrypt::cbc::tls_cbc_decrypt(
-            mac,
-            &mac_key,
-            &key,
-            seq,
-            rec.ctype,
-            rec.version,
-            rec.payload,
-        );
+        let opened = if explicit_iv {
+            sharkpipe_tlsdecrypt::cbc::tls_cbc_decrypt(
+                mac,
+                mac_key,
+                key,
+                seq,
+                rec.ctype,
+                rec.version,
+                rec.payload,
+            )
+        } else {
+            tls10_cbc_decrypt(
+                mac,
+                mac_key,
+                key,
+                &mut chain_iv,
+                seq,
+                rec.ctype,
+                rec.version,
+                rec.payload,
+            )
+        };
         seq += 1;
         let Some(pt) = opened else {
             events[rec.ev].expert(
@@ -1400,13 +1578,102 @@ fn decrypt_tls12_cbc_dir(
     }
 }
 
-/// Recover the TLS 1.2 master secret from an RSA-key-exchange ClientKeyExchange
+/// Decrypt a TLS 1.2 CBC application/handshake stream direction
+/// (MAC-then-encrypt, explicit IV in each record).
+#[allow(clippy::too_many_arguments)]
+fn decrypt_tls12_cbc_dir(
+    recs: &[Rec],
+    master_secret: &[u8],
+    client_random: &[u8],
+    server_random: &[u8],
+    prf: HashAlg,
+    key_len: usize,
+    mac: MacAlg,
+    is_client: bool,
+    events: &mut Vec<StreamEvent>,
+    plain: &mut ByteStream,
+    alpn: &mut Option<String>,
+) {
+    let (mac_key, key) = sharkpipe_tlsdecrypt::derive_tls12_cbc_keys(
+        prf,
+        key_len,
+        mac.len(),
+        master_secret,
+        client_random,
+        server_random,
+        is_client,
+    );
+    decrypt_cbc_dir_keys(
+        recs,
+        &mac_key,
+        &key,
+        mac,
+        true,
+        [0u8; 16],
+        events,
+        plain,
+        alpn,
+    );
+}
+
+/// Decrypt a TLS 1.0 (version 0x0301, implicit chained IV) or TLS 1.1
+/// (version 0x0302, explicit IV) CBC stream direction. Both use the legacy
+/// MD5/SHA1 PRF for key expansion.
+#[allow(clippy::too_many_arguments)]
+fn decrypt_legacy_cbc_dir(
+    version: u16,
+    recs: &[Rec],
+    master_secret: &[u8],
+    client_random: &[u8],
+    server_random: &[u8],
+    key_len: usize,
+    mac: MacAlg,
+    is_client: bool,
+    events: &mut Vec<StreamEvent>,
+    plain: &mut ByteStream,
+    alpn: &mut Option<String>,
+) {
+    if version == 0x0302 {
+        let (mac_key, key) = derive_tls11_cbc_keys(
+            key_len,
+            mac.len(),
+            master_secret,
+            client_random,
+            server_random,
+            is_client,
+        );
+        decrypt_cbc_dir_keys(
+            recs,
+            &mac_key,
+            &key,
+            mac,
+            true,
+            [0u8; 16],
+            events,
+            plain,
+            alpn,
+        );
+    } else {
+        let (mac_key, key, iv) = derive_tls10_cbc_keys(
+            key_len,
+            mac.len(),
+            master_secret,
+            client_random,
+            server_random,
+            is_client,
+        );
+        decrypt_cbc_dir_keys(recs, &mac_key, &key, mac, false, iv, events, plain, alpn);
+    }
+}
+
+/// Recover the master secret from an RSA-key-exchange ClientKeyExchange
 /// message body using the server's RSA private key:
 /// premaster = RSA_decrypt(body), master = PRF(premaster, "master secret", cr || sr).
 fn rsa_master_secret(
     rsa: &RsaPrivateKey,
     cke_body: &[u8],
     prf: HashAlg,
+    version: u16,
     client_random: &[u8],
     server_random: &[u8],
 ) -> Option<Vec<u8>> {
@@ -1432,13 +1699,12 @@ fn rsa_master_secret(
     let mut seed = Vec::with_capacity(client_random.len() + server_random.len());
     seed.extend_from_slice(client_random);
     seed.extend_from_slice(server_random);
-    Some(sharkpipe_tlsdecrypt::tls12_prf(
-        prf,
-        &premaster,
-        b"master secret",
-        &seed,
-        48,
-    ))
+    // TLS 1.0/1.1 derive the master secret with the legacy MD5/SHA1 PRF.
+    Some(if version >= 0x0303 {
+        sharkpipe_tlsdecrypt::tls12_prf(prf, &premaster, b"master secret", &seed, 48)
+    } else {
+        tls10_prf(&premaster, b"master secret", &seed, 48)
+    })
 }
 
 /// Stream-level TLS record/handshake dissection with optional keylog decryption.
@@ -1531,6 +1797,7 @@ pub fn dissect_stream(
                                         rsa,
                                         cke,
                                         si.prf,
+                                        sh.chosen_version,
                                         &ch.random,
                                         &sh.random,
                                     );
@@ -1583,7 +1850,7 @@ pub fn dissect_stream(
                                 );
                             }
                             SuiteMode::Cbc { key_len, mac } => {
-                                if sh.chosen_version >= 0x0302 {
+                                if sh.chosen_version >= 0x0303 {
                                     decrypt_tls12_cbc_dir(
                                         &c2s_recs,
                                         ms,
@@ -1603,6 +1870,37 @@ pub fn dissect_stream(
                                         &ch.random,
                                         &sh.random,
                                         si.prf,
+                                        key_len,
+                                        mac,
+                                        false,
+                                        &mut events,
+                                        &mut ps2c,
+                                        &mut alpn,
+                                    );
+                                } else if sh.chosen_version == 0x0301
+                                    || sh.chosen_version == 0x0302
+                                {
+                                    // TLS 1.0 / TLS 1.1 CBC: legacy MD5/SHA1 PRF;
+                                    // 1.0 uses implicit chained IVs, 1.1 explicit IVs.
+                                    decrypt_legacy_cbc_dir(
+                                        sh.chosen_version,
+                                        &c2s_recs,
+                                        ms,
+                                        &ch.random,
+                                        &sh.random,
+                                        key_len,
+                                        mac,
+                                        true,
+                                        &mut events,
+                                        &mut pc2s,
+                                        &mut alpn,
+                                    );
+                                    decrypt_legacy_cbc_dir(
+                                        sh.chosen_version,
+                                        &s2c_recs,
+                                        ms,
+                                        &ch.random,
+                                        &sh.random,
                                         key_len,
                                         mac,
                                         false,

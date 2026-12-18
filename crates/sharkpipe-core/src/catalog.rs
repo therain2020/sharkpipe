@@ -399,6 +399,74 @@ pub const SNMP_FIELDS: &[FieldDef] = &[
     f("snmp.value", "str", "Variable binding value"),
     f("snmp.error_status", "u64", "Error status"),
     f("snmp.error_index", "u64", "Error index"),
+    f("snmp.msg_id", "u64", "SNMPv3 message id"),
+    f("snmp.msg_max_size", "u64", "SNMPv3 message max size"),
+    f("snmp.msg_flags", "u64", "SNMPv3 message flags"),
+    f("snmp.msg_security_model", "u64", "SNMPv3 security model"),
+    f("snmp.msg_user_name", "str", "SNMPv3 user name"),
+    f("snmp.msg_auth_params", "str", "SNMPv3 authentication parameters (hex)"),
+    f("snmp.msg_priv_params", "str", "SNMPv3 privacy parameters (hex)"),
+];
+
+pub const FTP_FIELDS: &[FieldDef] = &[
+    f("ftp.request.command", "str", "FTP request command"),
+    f("ftp.request.arg", "str", "FTP request argument"),
+    f("ftp.response.code", "u64", "FTP response code"),
+    f("ftp.response.arg", "str", "FTP response argument"),
+];
+
+pub const SIP_FIELDS: &[FieldDef] = &[
+    f("sip.method", "str", "SIP request method"),
+    f("sip.request_uri", "str", "SIP request URI"),
+    f("sip.response_code", "u64", "SIP response status code"),
+    f("sip.from", "str", "SIP From header"),
+    f("sip.to", "str", "SIP To header"),
+    f("sip.call_id", "str", "SIP Call-ID header"),
+    f("sip.cseq", "str", "SIP CSeq header"),
+];
+
+pub const RTP_FIELDS: &[FieldDef] = &[
+    f("rtp.version", "u64", "RTP version"),
+    f("rtp.p_type", "u64", "RTP payload type"),
+    f("rtp.seq", "u64", "RTP sequence number"),
+    f("rtp.timestamp", "u64", "RTP timestamp"),
+    f("rtp.ssrc", "u64", "RTP synchronization source"),
+    f("rtp.marker", "bool", "RTP marker bit"),
+];
+
+pub const DHCPV6_FIELDS: &[FieldDef] = &[
+    f("dhcpv6.msgtype", "u64", "DHCPv6 message type"),
+    f("dhcpv6.transaction_id", "str", "DHCPv6 transaction id (hex)"),
+    f("dhcpv6.client_id", "str", "DHCPv6 client identifier (hex)"),
+    f("dhcpv6.server_id", "str", "DHCPv6 server identifier (hex)"),
+    f("dhcpv6.option.code", "u64", "DHCPv6 option code"),
+];
+
+pub const LDAP_FIELDS: &[FieldDef] = &[
+    f("ldap.message_id", "u64", "LDAP message ID"),
+    f("ldap.protocol_op", "str", "LDAP protocol operation"),
+    f("ldap.result_code", "u64", "LDAP result code"),
+    f("ldap.name", "str", "LDAP bind name"),
+    f("ldap.base_object", "str", "LDAP search base object"),
+    f("ldap.version", "u64", "LDAP version"),
+];
+
+pub const KERBEROS_FIELDS: &[FieldDef] = &[
+    f("kerberos.msg_type", "u64", "Kerberos message type"),
+    f("kerberos.realm", "str", "Kerberos realm"),
+    f("kerberos.cname", "str", "Kerberos client name"),
+    f("kerberos.sname", "str", "Kerberos server name"),
+    f("kerberos.error_code", "u64", "Kerberos error code"),
+];
+
+pub const COAP_FIELDS: &[FieldDef] = &[
+    f("coap.version", "u64", "CoAP version"),
+    f("coap.type", "u64", "CoAP message type"),
+    f("coap.code", "u64", "CoAP code"),
+    f("coap.message_id", "u64", "CoAP message id"),
+    f("coap.option.number", "u64", "CoAP option number"),
+    f("coap.option.value", "str", "CoAP option value"),
+    f("coap.payload", "str", "CoAP payload"),
 ];
 
 pub const GRPC_FIELDS: &[FieldDef] = &[
@@ -443,6 +511,13 @@ pub const PROTOCOLS: &[ProtocolDef] = &[
     ProtocolDef { abbrev: "radius", name: "RADIUS", fields: RADIUS_FIELDS },
     ProtocolDef { abbrev: "snmp", name: "Simple Network Management Protocol", fields: SNMP_FIELDS },
     ProtocolDef { abbrev: "grpc", name: "gRPC", fields: GRPC_FIELDS },
+    ProtocolDef { abbrev: "ftp", name: "File Transfer Protocol", fields: FTP_FIELDS },
+    ProtocolDef { abbrev: "sip", name: "Session Initiation Protocol", fields: SIP_FIELDS },
+    ProtocolDef { abbrev: "rtp", name: "Real-Time Transport Protocol", fields: RTP_FIELDS },
+    ProtocolDef { abbrev: "dhcpv6", name: "DHCPv6", fields: DHCPV6_FIELDS },
+    ProtocolDef { abbrev: "ldap", name: "Lightweight Directory Access Protocol", fields: LDAP_FIELDS },
+    ProtocolDef { abbrev: "kerberos", name: "Kerberos", fields: KERBEROS_FIELDS },
+    ProtocolDef { abbrev: "coap", name: "Constrained Application Protocol", fields: COAP_FIELDS },
     ProtocolDef { abbrev: "tshark", name: "tshark fallback", fields: TSHARK_FIELDS },
     ProtocolDef { abbrev: "data", name: "Data", fields: DATA_FIELDS },
 ];

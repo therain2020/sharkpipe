@@ -1,0 +1,96 @@
+{
+  "name": "exddl",
+  "label": "Example DDL v2 Protocol",
+  "match": {"ports": [9987], "proto": "udp"},
+  "fields": [
+    {
+      "name": "exddl.header",
+      "label": "Header",
+      "type": "block",
+      "offset": 0,
+      "fields": [
+        {
+          "name": "exddl.flags",
+          "label": "Flags",
+          "type": "u8",
+          "offset": 0,
+          "bits": [
+            {"name": "version", "lsb": 6, "len": 2},
+            {"name": "ack", "lsb": 0, "len": 1}
+          ]
+        },
+        {
+          "name": "exddl.kind",
+          "label": "Kind",
+          "type": "u8",
+          "offset": 1,
+          "enum_map": {"1": "request", "2": "reply"}
+        },
+        {
+          "name": "exddl.len",
+          "label": "Length",
+          "type": "u8",
+          "offset": 2
+        },
+        {
+          "name": "exddl.seq",
+          "label": "Sequence",
+          "type": "u16",
+          "offset": 3,
+          "endian": "big"
+        }
+      ]
+    },
+    {
+      "name": "exddl.ack_id",
+      "label": "Ack ID",
+      "type": "u16",
+      "offset": 5,
+      "endian": "big",
+      "if": {"field": "exddl.flags.ack", "op": "eq", "value": 1}
+    },
+    {
+      "name": "exddl.body",
+      "label": "Body",
+      "type": "switch",
+      "switch_on": "exddl.kind",
+      "offset": 7,
+      "cases": {
+        "1": {
+          "fields": [
+            {
+              "name": "exddl.payload",
+              "label": "Payload",
+              "type": "utf8",
+              "offset": 0,
+              "length_from": "exddl.len"
+            }
+          ]
+        },
+        "2": {
+          "fields": [
+            {"name": "exddl.reply_code", "label": "Reply Code", "type": "u8", "offset": 0},
+            {
+              "name": "exddl.values",
+              "label": "Values",
+              "type": "u8",
+              "offset": 1,
+              "count_from": "exddl.len"
+            }
+          ]
+        }
+      },
+      "default": {
+        "fields": [
+          {
+            "name": "exddl.raw",
+            "label": "Raw",
+            "type": "bytes",
+            "offset": 0,
+            "length_from": "exddl.len"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -6,4 +6,5 @@ license.workspace = true
 description = "Optional tshark subprocess fallback for long-tail protocols in sharkpipe"
 
 [dependencies]
+serde_json = { workspace = true }
 sharkpipe-core = { path = "../sharkpipe-core" }

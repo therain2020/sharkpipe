@@ -3,7 +3,10 @@
 //! DNS-over-TCP, SSH) over them, and attaches the resulting protocol layers to
 //! the frame where each message completes.
 
-use crate::dissect::{dns, grpc, http, http2, mqtt, mysql, pgsql, redis, smb2, smtp, ssh, tls, websocket};
+use crate::dissect::{
+    dns, ftp, grpc, http, http2, kerberos, ldap, mqtt, mysql, pgsql, redis, sip, smb2, smtp, ssh,
+    tls, websocket,
+};
 use crate::flow::{Flow, FlowTable, Transport};
 use crate::types::{ExpertInfo, Field, FieldValue, Packet, Severity};
 use sharkpipe_tlsdecrypt::KeyLog;
@@ -424,6 +427,14 @@ fn dissect_plain_stream(
         mysql::dissect_stream(c2s, s2c, out);
     } else if is_port(&[6379]) {
         redis::dissect_stream(c2s, s2c, out);
+    } else if is_port(&[21]) {
+        ftp::dissect_stream(c2s, s2c, out);
+    } else if is_port(&[389]) {
+        ldap::dissect_stream(c2s, s2c, out);
+    } else if is_port(&[88]) {
+        kerberos::dissect_stream(c2s, s2c, out);
+    } else if is_port(&[5060]) {
+        sip::dissect_stream(c2s, s2c, out);
     }
 }
 

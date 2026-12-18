@@ -2,13 +2,19 @@
 //!
 //! When `tshark` is on PATH, frames that sharkpipe could only label as `data`
 //! are annotated with a reassembled layer built from tshark's dissection
-//! (`frame.number`, `_ws.col.Protocol`, `_ws.col.Info`).
+//! (`frame.number`, `_ws.col.Protocol`, `_ws.col.Info`). In addition a single
+//! `-T ek` invocation collects tshark's full field dissection and merges up to
+//! 32 of those fields per frame as `tshark.f.<field>` (field-level merge,
+//! best effort).
 
 use sharkpipe_core::stream::refresh_frame_protocols;
 use sharkpipe_core::{ExpertInfo, Field, FieldValue, Layer, Packet, Severity};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// Maximum number of field-level `tshark.f.*` fields merged per frame.
+pub const MAX_EK_FIELDS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeStatus {
@@ -116,7 +122,118 @@ fn protocol_token(col_protocol: &str) -> String {
     }
 }
 
-fn annotate_frame(pkt: &mut Packet, col_protocol: &str, info: &str) {
+fn json_scalar_to_string(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// tshark 5.x `-T ek` emits object keys as `<layer>_<field abbrev with dots
+/// replaced by underscores>`, e.g. layer `bgp` key `bgp_bgp_type` for the
+/// tshark field `bgp.type`, layer `ip` key `ip_ip_src` for `ip.src`.
+///
+/// Returns `None` for pseudo keys (`text`), frame metadata (`frame.*`) and
+/// `_ws.*` column fields, which are dropped from the field-level merge.
+fn ek_key_to_field_name(layer: &str, key: &str) -> Option<String> {
+    if layer == "frame" || key.starts_with("_ws") {
+        return None;
+    }
+    let rest = key.strip_prefix(layer)?.strip_prefix('_')?;
+    if rest.is_empty() {
+        return None;
+    }
+    let name = rest.replace('_', ".");
+    if name == "text" || name.starts_with("frame.") || name.starts_with("_ws.") {
+        return None;
+    }
+    Some(name)
+}
+
+/// Parse tshark `-T ek` output (Elasticsearch JSON lines) into per-frame
+/// field lists: frame number -> sorted, deduplicated `(field_name, display)`
+/// pairs. The `{"index": ...}` marker lines, `frame.*` metadata and
+/// non-protocol pseudo keys (`text`) are skipped; multi-valued fields are
+/// joined with `,`. Malformed lines are ignored.
+pub fn parse_ek_output(text: &str) -> HashMap<u32, Vec<(String, String)>> {
+    let mut out: HashMap<u32, Vec<(String, String)>> = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(layers) = doc.get("layers").and_then(|l| l.as_object()) else {
+            continue;
+        };
+        let Some(number) = layers
+            .get("frame")
+            .and_then(|f| f.as_object())
+            .and_then(|f| {
+                f.get("frame_frame_number")
+                    .or_else(|| f.get("frame.number"))
+                    .or_else(|| f.get("number"))
+            })
+            .and_then(json_scalar_to_string)
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let mut fields: Vec<(String, String)> = Vec::new();
+        for (layer, obj) in layers {
+            if layer == "frame" {
+                continue;
+            }
+            let Some(map) = obj.as_object() else {
+                continue;
+            };
+            for (key, val) in map {
+                let Some(name) = ek_key_to_field_name(layer, key) else {
+                    continue;
+                };
+                let display = match val {
+                    serde_json::Value::Array(items) => {
+                        if items.is_empty() {
+                            continue;
+                        }
+                        let joined = items
+                            .iter()
+                            .filter_map(json_scalar_to_string)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        if joined.is_empty() {
+                            continue;
+                        }
+                        joined
+                    }
+                    other => match json_scalar_to_string(other) {
+                        Some(s) => s,
+                        None => continue,
+                    },
+                };
+                fields.push((name, display));
+            }
+        }
+        if fields.is_empty() {
+            continue;
+        }
+        fields.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        fields.dedup_by(|a, b| a.0 == b.0);
+        out.insert(number, fields);
+    }
+    out
+}
+
+fn annotate_frame(
+    pkt: &mut Packet,
+    col_protocol: &str,
+    info: &str,
+    ek_fields: &[(String, String)],
+) {
     let proto = protocol_token(col_protocol);
     let expert = ExpertInfo {
         severity: Severity::Chat,
@@ -130,16 +247,31 @@ fn annotate_frame(pkt: &mut Packet, col_protocol: &str, info: &str) {
         display: value.to_string(),
         protocol: proto.clone(),
     };
+    let mut fields = vec![
+        mk_field("tshark.protocol", "Protocol", col_protocol),
+        mk_field("tshark.info", "Info", info),
+    ];
+    // Field-level merge: deterministic (sorted by tshark field name, deduped)
+    // and capped at MAX_EK_FIELDS per frame.
+    let mut merged: Vec<(String, String)> = ek_fields.to_vec();
+    merged.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    merged.dedup_by(|a, b| a.0 == b.0);
+    for (name, value) in merged.into_iter().take(MAX_EK_FIELDS) {
+        fields.push(Field {
+            name: format!("tshark.f.{}", name.to_ascii_lowercase()),
+            label: name,
+            value: FieldValue::Str(value.clone()),
+            display: value,
+            protocol: proto.clone(),
+        });
+    }
     let layer = Layer {
         protocol: proto.clone(),
         name: "tshark fallback".to_string(),
         start: 0,
         end: 0,
         reassembled: true,
-        fields: vec![
-            mk_field("tshark.protocol", "Protocol", col_protocol),
-            mk_field("tshark.info", "Info", info),
-        ],
+        fields,
         expert: vec![expert.clone()],
     };
     pkt.expert.push(expert);
@@ -152,11 +284,23 @@ fn annotate_frame(pkt: &mut Packet, col_protocol: &str, info: &str) {
 }
 
 /// Apply tshark results to frames whose `top_protocol == "data"`.
+#[allow(dead_code)] // kept for tests; fallback_dissect uses apply_annotations_with_fields
 fn apply_annotations(
     frames: &mut [Packet],
     parsed: &HashMap<u32, (String, String)>,
 ) -> usize {
+    apply_annotations_with_fields(frames, parsed, &HashMap::new())
+}
+
+/// Like [`apply_annotations`] but also merges `tshark.f.*` fields from a
+/// `-T ek` dissection keyed by frame number.
+fn apply_annotations_with_fields(
+    frames: &mut [Packet],
+    parsed: &HashMap<u32, (String, String)>,
+    ek: &HashMap<u32, Vec<(String, String)>>,
+) -> usize {
     let mut annotated = 0usize;
+    const EMPTY: &[(String, String)] = &[];
     for pkt in frames.iter_mut() {
         if pkt.top_protocol != "data" {
             continue;
@@ -164,7 +308,8 @@ fn apply_annotations(
         let Some((col_protocol, info)) = parsed.get(&pkt.meta.number) else {
             continue;
         };
-        annotate_frame(pkt, col_protocol, info);
+        let ek_fields = ek.get(&pkt.meta.number).map(Vec::as_slice).unwrap_or(EMPTY);
+        annotate_frame(pkt, col_protocol, info, ek_fields);
         annotated += 1;
     }
     annotated
@@ -224,7 +369,30 @@ pub fn fallback_dissect(frames: &mut Vec<Packet>, capture_path: &Path) -> Bridge
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let parsed = parse_field_output(&stdout);
-    let n = apply_annotations(frames, &parsed);
+    // Best effort: one batch `-T ek` call for field-level merge on the frames
+    // we are about to annotate. A failure here never blocks protocol/info.
+    let ek_parsed = if frames
+        .iter()
+        .any(|p| p.top_protocol == "data" && parsed.contains_key(&p.meta.number))
+    {
+        match tshark_cmd(&tshark)
+            .arg("-r")
+            .arg(capture_path)
+            .arg("-T")
+            .arg("ek")
+            .arg("-n")
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(o) if o.status.success() => {
+                parse_ek_output(&String::from_utf8_lossy(&o.stdout))
+            }
+            _ => HashMap::new(),
+        }
+    } else {
+        HashMap::new()
+    };
+    let n = apply_annotations_with_fields(frames, &parsed, &ek_parsed);
     BridgeReport {
         available: true,
         frames_annotated: n,
@@ -368,6 +536,109 @@ mod tests {
         assert_eq!(frames[0].top_protocol, "smb2");
         assert_eq!(frames[0].info, "Data");
         assert_eq!(frames[0].display("tshark.info"), Some(""));
+    }
+
+    #[test]
+    fn parse_ek_output_mock_lines() {
+        // Shape captured from tshark 5.0.1 `-T ek -n`: a `{"index":...}`
+        // marker line followed by one `{"timestamp":...,"layers":{...}}` line
+        // per frame, keys prefixed by the layer name.
+        let mock = concat!(
+            "{\"index\":{\"_index\":\"packets-2023-11-15\"}}\n",
+            "{\"timestamp\":\"1700000000001\",\"layers\":{",
+            "\"frame\":{\"frame_frame_number\":\"1\",\"frame_frame_protocols\":\"eth:ethertype:bgp\"},",
+            "\"bgp\":{\"bgp_bgp_type\":\"1\",\"bgp_bgp_marker\":\"ffffffff\"},",
+            "\"eth\":{\"eth_eth_src\":\"02:00:00:00:00:01\",\"text\":\"ignored\"}}}\n",
+            "{\"index\":{\"_index\":\"packets-2023-11-15\"}}\n",
+            "{\"timestamp\":\"1700000000002\",\"layers\":{",
+            "\"frame\":{\"frame_frame_number\":\"2\",\"frame_frame_protocols\":\"eth:ethertype:ip\"},",
+            "\"ip\":{\"ip_ip_src\":\"10.0.0.1\",\"ip_ip_addr\":[\"10.0.0.1\",\"10.0.0.2\"],\"ip_ip_flags_df\":true}}}",
+            "\n",
+            "garbage line\n",
+            "{\"timestamp\":\"1700000000003\",\"layers\":{\"frame\":{\"frame_frame_number\":\"3\"}}}\n",
+        );
+        let parsed = parse_ek_output(mock);
+        assert_eq!(parsed.len(), 2, "frame 3 has no non-frame fields");
+
+        let f1 = &parsed[&1];
+        assert_eq!(
+            f1,
+            &vec![
+                ("bgp.marker".to_string(), "ffffffff".to_string()),
+                ("bgp.type".to_string(), "1".to_string()),
+                ("eth.src".to_string(), "02:00:00:00:00:01".to_string()),
+            ]
+        );
+        let names: Vec<&str> = f1.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.iter().all(|n| !n.starts_with("frame.")));
+        assert!(names.iter().all(|n| !n.contains("text")));
+
+        let f2 = &parsed[&2];
+        assert_eq!(
+            f2,
+            &vec![
+                ("ip.addr".to_string(), "10.0.0.1,10.0.0.2".to_string()),
+                ("ip.flags.df".to_string(), "true".to_string()),
+                ("ip.src".to_string(), "10.0.0.1".to_string()),
+            ]
+        );
+        assert!(parsed.get(&3).is_none());
+    }
+
+    #[test]
+    fn ek_merge_names_labels_and_dedup() {
+        let mut frames = vec![data_packet(1)];
+        let mut parsed = HashMap::new();
+        parsed.insert(1u32, ("BGP".to_string(), "OPEN Message".to_string()));
+        let mut ek: HashMap<u32, Vec<(String, String)>> = HashMap::new();
+        ek.insert(
+            1,
+            vec![
+                ("bgp.type".to_string(), "1".to_string()),
+                ("bgp.marker".to_string(), "ffffffff".to_string()),
+                ("bgp.type".to_string(), "1".to_string()),
+                ("BGP.Case".to_string(), "X".to_string()),
+            ],
+        );
+        assert_eq!(apply_annotations_with_fields(&mut frames, &parsed, &ek), 1);
+        let pkt = &frames[0];
+        let layer = pkt.layers.last().unwrap();
+        let names: Vec<&str> = layer.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "tshark.protocol",
+                "tshark.info",
+                "tshark.f.bgp.case",
+                "tshark.f.bgp.marker",
+                "tshark.f.bgp.type",
+            ]
+        );
+        let f = pkt.field("tshark.f.bgp.type").unwrap();
+        assert_eq!(f.label, "bgp.type");
+        assert_eq!(f.value, FieldValue::Str("1".to_string()));
+        assert_eq!(f.display, "1");
+        assert_eq!(f.protocol, "bgp");
+        assert_eq!(pkt.display("tshark.f.bgp.marker"), Some("ffffffff"));
+        let cased = pkt.field("tshark.f.bgp.case").unwrap();
+        assert_eq!(cased.label, "BGP.Case");
+    }
+
+    #[test]
+    fn ek_merge_caps_at_32_fields() {
+        let mut frames = vec![data_packet(1)];
+        let mut parsed = HashMap::new();
+        parsed.insert(1u32, ("BGP".to_string(), "OPEN Message".to_string()));
+        let ek_fields: Vec<(String, String)> = (0..40)
+            .map(|i| (format!("bgp.f{:02}", i), i.to_string()))
+            .collect();
+        let mut ek: HashMap<u32, Vec<(String, String)>> = HashMap::new();
+        ek.insert(1, ek_fields);
+        assert_eq!(apply_annotations_with_fields(&mut frames, &parsed, &ek), 1);
+        let layer = frames[0].layers.last().unwrap();
+        assert_eq!(layer.fields.len(), 2 + MAX_EK_FIELDS);
+        assert_eq!(layer.fields[2].name, "tshark.f.bgp.f00");
+        assert_eq!(layer.fields[33].name, "tshark.f.bgp.f31");
     }
 
     #[test]

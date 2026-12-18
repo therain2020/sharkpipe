@@ -11,6 +11,7 @@ pub mod gcm;
 pub mod hkdf;
 pub mod hmac;
 pub mod keylog;
+pub mod md5;
 pub mod poly1305;
 pub mod prf;
 pub mod rsa;

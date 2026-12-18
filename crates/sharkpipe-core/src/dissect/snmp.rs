@@ -1,6 +1,7 @@
 //! SNMP dissection (BER-based, M12b). Handles SNMPv1/v2c community messages:
 //! version, community, PDU type, request-id / error-status / error-index and
-//! variable bindings (OID -> `snmp.name`, value -> `snmp.value`).
+//! variable bindings (OID -> `snmp.name`, value -> `snmp.value`), plus the
+//! SNMPv3 message header and USM security parameters (M27).
 
 use super::ber::{self, Class, Tlv};
 use super::{data, Ctx, PacketBuilder};
@@ -156,6 +157,142 @@ fn integer_child(tlv: &Tlv<'_>) -> Option<i64> {
     }
 }
 
+/// Decode an SNMPv3 message body: `HeaderData` (`msgGlobalData`), the USM
+/// `msgSecurityParameters` OCTET STRING, and the privacy flag. Encrypted
+/// scoped PDUs are annotated with an expert Note.
+fn decode_v3(children: &[Tlv<'_>], b: &mut PacketBuilder) {
+    let mut msg_id: Option<u64> = None;
+    let mut msg_flags: Option<u64> = None;
+    let mut user: Option<String> = None;
+    let mut malformed = false;
+
+    // HeaderData ::= SEQUENCE { msgID, msgMaxSize, msgFlags, msgSecurityModel }
+    match children.get(1) {
+        Some(header) if header.is_universal(ber::TAG_SEQUENCE) && header.tag.constructed => {
+            let h = header.children();
+            if let Some(v) = h.first().and_then(integer_child).and_then(|v| u64::try_from(v).ok()) {
+                msg_id = Some(v);
+                b.field("snmp.msg_id", "Message ID", FieldValue::U64(v), v.to_string());
+            }
+            if let Some(v) = h
+                .get(1)
+                .and_then(integer_child)
+                .and_then(|v| u64::try_from(v).ok())
+            {
+                b.field(
+                    "snmp.msg_max_size",
+                    "Maximum Message Size",
+                    FieldValue::U64(v),
+                    v.to_string(),
+                );
+            }
+            if let Some(flags_bytes) = h.get(2).and_then(|t| t.as_octet_string()) {
+                if let Some(&f) = flags_bytes.first() {
+                    msg_flags = Some(f as u64);
+                    b.field(
+                        "snmp.msg_flags",
+                        "Message Flags",
+                        FieldValue::U64(f as u64),
+                        (f as u64).to_string(),
+                    );
+                } else {
+                    malformed = true;
+                }
+            } else {
+                malformed = true;
+            }
+            if let Some(v) = h
+                .get(3)
+                .and_then(integer_child)
+                .and_then(|v| u64::try_from(v).ok())
+            {
+                b.field(
+                    "snmp.msg_security_model",
+                    "Security Model",
+                    FieldValue::U64(v),
+                    v.to_string(),
+                );
+            }
+            if h.len() < 4 {
+                malformed = true;
+            }
+        }
+        _ => malformed = true,
+    }
+
+    // msgSecurityParameters OCTET STRING wraps the USM SEQUENCE.
+    match children.get(2).and_then(|t| t.as_octet_string()) {
+        Some(usm_bytes) => match ber::parse_tlv(&usm_bytes) {
+            Some(seq) if seq.is_universal(ber::TAG_SEQUENCE) && seq.tag.constructed => {
+                let kids = seq.children();
+                if kids.len() < 4 {
+                    malformed = true;
+                }
+                if let Some(u) = kids.get(3).and_then(|t| t.as_octet_string()) {
+                    let s = String::from_utf8_lossy(&u).into_owned();
+                    b.field(
+                        "snmp.msg_user_name",
+                        "User Name",
+                        FieldValue::Str(s.clone()),
+                        s.clone(),
+                    );
+                    user = Some(s);
+                } else if kids.len() >= 4 {
+                    malformed = true;
+                }
+                if let Some(ap) = kids.get(4).and_then(|t| t.as_octet_string()) {
+                    let h = hex(&ap);
+                    b.field(
+                        "snmp.msg_auth_params",
+                        "Authentication Parameters",
+                        FieldValue::Str(h.clone()),
+                        h,
+                    );
+                }
+                if let Some(pp) = kids.get(5).and_then(|t| t.as_octet_string()) {
+                    let h = hex(&pp);
+                    b.field(
+                        "snmp.msg_priv_params",
+                        "Privacy Parameters",
+                        FieldValue::Str(h.clone()),
+                        h,
+                    );
+                }
+            }
+            _ => malformed = true,
+        },
+        None => malformed = true,
+    }
+
+    if let Some(flags) = msg_flags {
+        if flags & 0x02 != 0 {
+            b.expert(
+                Severity::Note,
+                "Protocol",
+                "SNMPv3 encrypted PDU not decoded",
+            );
+        }
+    }
+    if malformed {
+        b.expert(
+            Severity::Note,
+            "Malformed",
+            "SNMPv3 message header/security parameters truncated or malformed",
+        );
+    }
+
+    let mut info = String::from("SNMPv3");
+    if let Some(id) = msg_id {
+        info.push_str(&format!(" msgID={}", id));
+    }
+    if let Some(u) = user {
+        if !u.is_empty() {
+            info.push_str(&format!(" user={}", u));
+        }
+    }
+    b.set_info(info);
+}
+
 pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
     let end = frame.len();
     if off >= end || end - off < 2 {
@@ -197,12 +334,7 @@ pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
             FieldValue::U64(version as u64),
             version.to_string(),
         );
-        b.expert(
-            Severity::Note,
-            "Protocol",
-            "SNMPv3 message: only the version is decoded",
-        );
-        b.set_info("SNMPv3");
+        decode_v3(&children, b);
         return;
     }
 

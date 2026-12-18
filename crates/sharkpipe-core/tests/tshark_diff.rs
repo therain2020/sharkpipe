@@ -5,8 +5,9 @@
 //! Without either the test prints a skip notice and returns Ok so CI never fails.
 //!
 //! The harness synthesises a deterministic pcapng corpus (eth/ARP/IPv4/TCP/UDP/
-//! ICMP, DNS, HTTP/1, TLS 1.2+1.3, HTTP/2 h2c, QUIC Initial), dissects each file
-//! with `sharkpipe_core::Capture` and with `tshark -T fields`, then compares the
+//! ICMP, DNS, HTTP/1, TLS 1.2+1.3, HTTP/2 h2c, QUIC Initial, FTP control,
+//! SIP over UDP, DHCPv6 Solicit/Reply, RTP), dissects each file with
+//! `sharkpipe_core::Capture` and with `tshark -T fields`, then compares the
 //! values of a curated list of shared field names frame by frame.
 //!
 //! Run with:
@@ -782,6 +783,122 @@ fn scenario_quic() -> Vec<RawFrame> {
     frames_to_raw(fs)
 }
 
+/// FTP control channel (TCP port 21): USER/PASS commands + 331/230 replies,
+/// then RETR + 150/226. No `220 ` banner: stream.rs's SMTP sniffer claims
+/// flows whose first server line starts with `220 ` before the port-21 FTP
+/// branch runs, and a multi-line `220-` banner is parsed differently by tshark
+/// (only the first line's text lands in `ftp.response.arg`). Skipping the
+/// banner keeps every line single-line so both engines agree exactly.
+fn scenario_ftp() -> Vec<RawFrame> {
+    let mut c = Conn::new(40012, 21);
+    c.c2s(b"USER anonymous\r\n");
+    c.s2c(b"331 Password required\r\n");
+    c.c2s(b"PASS secret\r\n");
+    c.s2c(b"230 Logged in\r\n");
+    c.c2s(b"RETR report.txt\r\n");
+    c.s2c(b"150 Opening data connection\r\n");
+    c.s2c(b"226 Transfer complete\r\n");
+    frames_to_raw(c.finish())
+}
+
+fn sip_invite_payload() -> Vec<u8> {
+    b"INVITE sip:bob@example.com SIP/2.0\r\n\
+Via: SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bK1\r\n\
+From: <sip:alice@example.com>;tag=abc\r\n\
+To: <sip:bob@example.com>\r\n\
+Call-ID: 1234@example.com\r\n\
+CSeq: 1 INVITE\r\n\
+Content-Length: 0\r\n\
+\r\n"
+        .to_vec()
+}
+
+fn sip_ok_payload() -> Vec<u8> {
+    b"SIP/2.0 200 OK\r\n\
+Via: SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bK1\r\n\
+From: <sip:alice@example.com>;tag=abc\r\n\
+To: <sip:bob@example.com>;tag=xyz\r\n\
+Call-ID: 1234@example.com\r\n\
+CSeq: 1 INVITE\r\n\
+Content-Length: 0\r\n\
+\r\n"
+        .to_vec()
+}
+
+fn scenario_sip() -> Vec<RawFrame> {
+    let mut fs = Vec::new();
+    fs.push(udp_frame(CLIENT_IP, SERVER_IP, 5060, 5060, &sip_invite_payload()));
+    fs.push(udp_frame(SERVER_IP, CLIENT_IP, 5060, 5060, &sip_ok_payload()));
+    frames_to_raw(fs)
+}
+
+fn dhcpv6_opt(code: u16, value: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&code.to_be_bytes());
+    v.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    v.extend_from_slice(value);
+    v
+}
+
+/// Solicit (msgtype 1): option 1 client-id (DUID-LL 00030001aabb) + option 6 ORO.
+fn dhcpv6_solicit_payload() -> Vec<u8> {
+    let mut v = vec![1, 0x01, 0x02, 0x03];
+    v.extend_from_slice(&dhcpv6_opt(1, &[0x00, 0x03, 0x00, 0x01, 0xaa, 0xbb]));
+    v.extend_from_slice(&dhcpv6_opt(6, &[0x00, 0x17, 0x00, 0x18]));
+    v
+}
+
+/// Reply (msgtype 7): option 1 client-id + option 3 IA_NA. Deliberately omits
+/// option 2 (server-id): tshark merges every DUID option into a single
+/// `dhcpv6.duid.bytes` list while sharkpipe splits client/server ids into
+/// `dhcpv6.client_id` / `dhcpv6.server_id`, so a frame carrying both would not
+/// be field-comparable without a whitelist.
+fn dhcpv6_reply_payload() -> Vec<u8> {
+    let mut v = vec![7, 0x01, 0x02, 0x03];
+    v.extend_from_slice(&dhcpv6_opt(1, &[0x00, 0x03, 0x00, 0x01, 0xaa, 0xbb]));
+    v.extend_from_slice(&dhcpv6_opt(3, &[0u8; 12]));
+    v
+}
+
+fn scenario_dhcpv6() -> Vec<RawFrame> {
+    let mut fs = Vec::new();
+    fs.push(udp_frame(CLIENT_IP, SERVER_IP, 546, 547, &dhcpv6_solicit_payload()));
+    fs.push(udp_frame(SERVER_IP, CLIENT_IP, 547, 546, &dhcpv6_reply_payload()));
+    frames_to_raw(fs)
+}
+
+fn rtp_payload(marker: bool, ptype: u8, seq: u16, ts: u32, ssrc: u32, data: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.push(0x80); // version 2, no padding/extension/CSRC
+    v.push(((if marker { 1 } else { 0 }) << 7) | (ptype & 0x7f));
+    v.extend_from_slice(&seq.to_be_bytes());
+    v.extend_from_slice(&ts.to_be_bytes());
+    v.extend_from_slice(&ssrc.to_be_bytes());
+    v.extend_from_slice(data);
+    v
+}
+
+/// RTP on even high ports (5000 -> 5002). tshark only decodes this with the
+/// `rtp.heuristic_rtp` preference enabled (see `tshark_fields`).
+fn scenario_rtp() -> Vec<RawFrame> {
+    let mut fs = Vec::new();
+    fs.push(udp_frame(
+        CLIENT_IP,
+        SERVER_IP,
+        5000,
+        5002,
+        &rtp_payload(false, 96, 1, 0x0002_7100, 0x1122_3344, &[0xff; 4]),
+    ));
+    fs.push(udp_frame(
+        CLIENT_IP,
+        SERVER_IP,
+        5000,
+        5002,
+        &rtp_payload(true, 96, 2, 0x0002_7100 + 160, 0x1122_3344, &[0xaa, 0xbb]),
+    ));
+    frames_to_raw(fs)
+}
+
 fn corpus() -> Vec<(&'static str, Vec<RawFrame>)> {
     vec![
         ("l2_l4", scenario_l2_l4()),
@@ -790,6 +907,10 @@ fn corpus() -> Vec<(&'static str, Vec<RawFrame>)> {
         ("tls", scenario_tls()),
         ("http2", scenario_http2()),
         ("quic", scenario_quic()),
+        ("ftp", scenario_ftp()),
+        ("sip", scenario_sip()),
+        ("dhcpv6", scenario_dhcpv6()),
+        ("rtp", scenario_rtp()),
     ]
 }
 
@@ -815,6 +936,10 @@ enum Kind {
     List(ItemKind),
     /// sharkpipe emits one comma-separated string; tshark emits one occurrence per item.
     Csv(ItemKind),
+    /// Single value taken verbatim: never split on tshark's `;` occurrence
+    /// aggregator. Needed for fields whose own value may contain semicolons
+    /// (e.g. SIP `From: <sip:a@b>;tag=abc`).
+    Raw(ItemKind),
 }
 
 struct Cmp {
@@ -949,6 +1074,33 @@ const COMPARE: &[Cmp] = &[
     Cmp { sp: "quic.token_length", ts: "quic.token_length", kind: Scalar(Int) },
     Cmp { sp: "quic.packet_number", ts: "quic.packet_number", kind: Scalar(Int) },
     Cmp { sp: "quic.connection.number", ts: "quic.connection.number", kind: Scalar(Int) },
+    // FTP (control channel, TCP 21)
+    Cmp { sp: "ftp.request.command", ts: "ftp.request.command", kind: Scalar(Str) },
+    Cmp { sp: "ftp.request.arg", ts: "ftp.request.arg", kind: Scalar(Str) },
+    Cmp { sp: "ftp.response.code", ts: "ftp.response.code", kind: Scalar(Int) },
+    Cmp { sp: "ftp.response.arg", ts: "ftp.response.arg", kind: Scalar(Str) },
+    // SIP (UDP 5060); tshark uses upper-case header-named fields.
+    Cmp { sp: "sip.method", ts: "sip.Method", kind: Scalar(Str) },
+    Cmp { sp: "sip.request_uri", ts: "sip.r-uri", kind: Scalar(Str) },
+    Cmp { sp: "sip.response_code", ts: "sip.Status-Code", kind: Scalar(Int) },
+    Cmp { sp: "sip.from", ts: "sip.From", kind: Raw(Str) },
+    Cmp { sp: "sip.to", ts: "sip.To", kind: Raw(Str) },
+    Cmp { sp: "sip.call_id", ts: "sip.Call-ID", kind: Scalar(Str) },
+    Cmp { sp: "sip.cseq", ts: "sip.CSeq", kind: Scalar(Str) },
+    // DHCPv6 (UDP 546/547): tshark spells transaction id `xid` (0x-prefixed
+    // hex, compared as HexStr), option code `option.type`, and client DUID
+    // `duid.bytes`.
+    Cmp { sp: "dhcpv6.msgtype", ts: "dhcpv6.msgtype", kind: Scalar(Int) },
+    Cmp { sp: "dhcpv6.transaction_id", ts: "dhcpv6.xid", kind: Scalar(HexStr) },
+    Cmp { sp: "dhcpv6.option.code", ts: "dhcpv6.option.type", kind: List(Int) },
+    Cmp { sp: "dhcpv6.client_id", ts: "dhcpv6.duid.bytes", kind: Scalar(HexStr) },
+    // RTP (heuristic, even UDP ports)
+    Cmp { sp: "rtp.version", ts: "rtp.version", kind: Scalar(Int) },
+    Cmp { sp: "rtp.marker", ts: "rtp.marker", kind: Scalar(Bool) },
+    Cmp { sp: "rtp.p_type", ts: "rtp.p_type", kind: Scalar(Int) },
+    Cmp { sp: "rtp.seq", ts: "rtp.seq", kind: Scalar(Int) },
+    Cmp { sp: "rtp.timestamp", ts: "rtp.timestamp", kind: Scalar(Int) },
+    Cmp { sp: "rtp.ssrc", ts: "rtp.ssrc", kind: Scalar(Int) },
 ];
 
 // ---------------------------------------------------------------------------
@@ -1024,7 +1176,7 @@ fn sp_items(pkt: &Packet, cmp: &Cmp) -> Vec<String> {
     for f in pkt.fields(cmp.sp) {
         let raw = field_value_to_string(&f.value);
         match cmp.kind {
-            Scalar(k) | List(k) => items.push(norm_item(&raw, k)),
+            Scalar(k) | List(k) | Raw(k) => items.push(norm_item(&raw, k)),
             Csv(k) => {
                 for part in raw.split(',') {
                     let p = part.trim();
@@ -1041,6 +1193,13 @@ fn sp_items(pkt: &Packet, cmp: &Cmp) -> Vec<String> {
 
 fn ts_items(raw: &str, cmp: &Cmp) -> Vec<String> {
     let mut items = Vec::new();
+    if let Raw(k) = cmp.kind {
+        let t = raw.trim();
+        if !t.is_empty() {
+            items.push(norm_item(t, k));
+        }
+        return items;
+    }
     for part in raw.split(';') {
         let p = part.trim();
         if p.is_empty() {
@@ -1048,6 +1207,7 @@ fn ts_items(raw: &str, cmp: &Cmp) -> Vec<String> {
         }
         match cmp.kind {
             Scalar(k) | List(k) | Csv(k) => items.push(norm_item(p, k)),
+            Raw(_) => unreachable!(),
         }
     }
     items.sort();
@@ -1154,6 +1314,10 @@ fn tshark_fields(
         "tcp.check_checksum:TRUE".to_string(),
         "-o".to_string(),
         "udp.check_checksum:TRUE".to_string(),
+        // Wireshark's RTP-over-UDP heuristic is off by default in tshark;
+        // without it the rtp scenario decodes as plain `data`.
+        "-o".to_string(),
+        "rtp.heuristic_rtp:TRUE".to_string(),
         "-e".to_string(),
         "frame.number".to_string(),
     ];

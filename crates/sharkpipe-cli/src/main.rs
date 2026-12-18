@@ -1,8 +1,9 @@
-//! sharkpipe CLI — eval / inspect / summary / list / mcp.
+//! sharkpipe CLI — eval / inspect / summary / list / tshark / mcp.
 
 use clap::{CommandFactory, Parser, Subcommand};
+use sharkpipe_core::{Capture, CompiledFilter, Packet};
 use sharkpipe_lang::{Output, Session};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 
 #[derive(Parser)]
@@ -63,6 +64,28 @@ enum Command {
         /// Print structured JSON data instead of text
         #[arg(long)]
         json: bool,
+    },
+    /// tshark-compatible capture inspection (display filter + field extraction)
+    #[command(after_long_help = "Without -T each line is: frame.number<TAB>frame.protocols<TAB>info.\nWith -T fields each line holds the -e fields joined by tabs; multi-valued fields\nare joined by ',' and absent fields print an empty column. With -T fields and no\n-e, frame.number is printed.")]
+    Tshark {
+        /// Capture file (pcap or pcapng)
+        #[arg(short = 'r', value_name = "FILE")]
+        read: String,
+        /// Display filter expression (Wireshark dfilter syntax)
+        #[arg(short = 'Y', value_name = "EXPR")]
+        filter: Option<String>,
+        /// Output format; only `fields` is supported
+        #[arg(short = 'T', value_name = "FORMAT")]
+        format: Option<String>,
+        /// Field to print (repeatable; used with -T fields)
+        #[arg(short = 'e', value_name = "FIELD")]
+        fields: Vec<String>,
+        /// Maximum number of frames to print
+        #[arg(short = 'c', value_name = "N")]
+        count: Option<u32>,
+        /// Accepted for compatibility (capture is already deterministic; no online name resolution)
+        #[arg(short = 'n')]
+        no_resolve: bool,
     },
     /// Run the MCP server over stdio
     Mcp,
@@ -169,6 +192,84 @@ fn escape_script_string(s: &str) -> String {
     out
 }
 
+/// Extract one `-e` field column for a frame. Multi-valued fields join their
+/// values with `,` (tshark default); absent/unknown fields yield an empty
+/// string. `info` is accepted as a pseudo-field for the frame's summary line.
+fn field_column(pkt: &Packet, name: &str) -> String {
+    if name == "info" {
+        return pkt.info.clone();
+    }
+    let vals: Vec<&str> = pkt.fields(name).map(|f| f.display.as_str()).collect();
+    vals.join(",")
+}
+
+/// tshark-compatible subcommand: display-filtered frame listing / field
+/// extraction over a capture, without invoking the real tshark.
+fn run_tshark(
+    read: &str,
+    filter: Option<&str>,
+    format: Option<&str>,
+    fields: &[String],
+    count: Option<u32>,
+) {
+    if let Some(fmt) = format {
+        if fmt != "fields" {
+            fail(&format!(
+                "unsupported -T format '{}': only 'fields' is supported",
+                fmt
+            ));
+        }
+    }
+    let compiled = match filter {
+        Some(expr) => match CompiledFilter::compile(expr) {
+            Ok(f) => Some(f),
+            Err(e) => fail(&format!("invalid display filter '{}': {}", expr, e)),
+        },
+        None => None,
+    };
+    let capture = match Capture::from_file(read) {
+        Ok(c) => c,
+        Err(e) => fail(&format!("failed to open '{}': {}", read, e)),
+    };
+    let fields_mode = format == Some("fields");
+    let field_names: Vec<String> = if fields.is_empty() {
+        vec!["frame.number".to_string()]
+    } else {
+        fields.to_vec()
+    };
+    let stdout = std::io::stdout();
+    let mut w = std::io::BufWriter::new(stdout.lock());
+    let mut printed: u32 = 0;
+    for pkt in &capture.frames {
+        if let Some(f) = &compiled {
+            if !f.matches(pkt) {
+                continue;
+            }
+        }
+        if let Some(max) = count {
+            if printed >= max {
+                break;
+            }
+        }
+        if fields_mode {
+            let cols: Vec<String> = field_names
+                .iter()
+                .map(|n| field_column(pkt, n))
+                .collect();
+            let _ = writeln!(w, "{}", cols.join("\t"));
+        } else {
+            let number = pkt
+                .display("frame.number")
+                .map(str::to_string)
+                .unwrap_or_else(|| pkt.meta.number.to_string());
+            let protocols = pkt.display("frame.protocols").unwrap_or("");
+            let _ = writeln!(w, "{}\t{}\t{}", number, protocols, pkt.info);
+        }
+        printed += 1;
+    }
+    let _ = w.flush();
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Some(keylog) = cli.keylog.as_deref() {
@@ -239,6 +340,19 @@ fn main() {
             src.push_str(&format!(" | select({})", field_list.join(", ")));
             src.push_str(&format!(" | limit({})", limit));
             eval_script(&src, false, json);
+        }
+        Command::Tshark {
+            read,
+            filter,
+            format,
+            fields,
+            count,
+            no_resolve,
+        } => {
+            // `-n` is accepted for compatibility; capture dissection is already
+            // deterministic and performs no online name resolution.
+            let _ = no_resolve;
+            run_tshark(&read, filter.as_deref(), format.as_deref(), &fields, count);
         }
         Command::Mcp => {
             if let Err(e) = sharkpipe_mcp::run_stdio() {

@@ -1,5 +1,6 @@
 //! sharkpipe-core — headless packet dissection kernel for AI agents.
 
+pub mod asn1;
 pub mod bytes;
 pub mod capture;
 pub mod catalog;

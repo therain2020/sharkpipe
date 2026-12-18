@@ -1,18 +1,238 @@
-//! DTLS dissection (M12b). Parses DTLS record headers (13 bytes: content type,
-//! version, epoch, 6-byte sequence number, length) and, for Handshake records,
-//! the DTLS handshake header (12 bytes: type, u24 length, message_seq,
-//! u24 fragment_offset, u24 fragment_length). ClientHello (unfragmented) yields
-//! SNI, ALPN and a JA3 fingerprint with the same formula as TLS over TCP.
+//! DTLS dissection (M12b / M29). Parses DTLS record headers (13 bytes: content
+//! type, version, epoch, 6-byte sequence number, length) and, for Handshake
+//! records, the DTLS handshake header (12 bytes: type, u24 length, message_seq,
+//! u24 fragment_offset, u24 fragment_length). ClientHello yields SNI, ALPN and
+//! a JA3 fingerprint with the same formula as TLS over TCP.
 //!
-//! Fragmented ClientHellos are only flagged with a Note (no reassembly).
+//! Fragmented handshake messages are reassembled across records/packets per
+//! flow (src/dst IP + ports + message_seq), stored in `DissectorState.ext`
+//! (`"dtls"`), with bounded memory (16 concurrent messages, 16 KiB each).
 
 use super::{data, Ctx, PacketBuilder};
 use crate::bytes::hex;
 use crate::types::{FieldValue, Severity};
 use md5::{Digest, Md5};
+use std::collections::BTreeMap;
 
 const RECORD_HDR_LEN: usize = 13;
 const HANDSHAKE_HDR_LEN: usize = 12;
+
+/// Bounded reassembly limits.
+const MAX_REASM_MSGS: usize = 16;
+const MAX_REASM_MSG_LEN: usize = 16 * 1024;
+
+/// Flow identity used to key reassembly state. IP addresses are prefixed with
+/// a version tag (4 = IPv4, 6 = IPv6) so the two cannot collide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FlowBase {
+    src: [u8; 17],
+    dst: [u8; 17],
+    sport: u16,
+    dport: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ReasmKey {
+    src: [u8; 17],
+    dst: [u8; 17],
+    sport: u16,
+    dport: u16,
+    msg_seq: u16,
+}
+
+struct FragBuf {
+    htype: u8,
+    total_len: usize,
+    buf: Vec<u8>,
+    ranges: Vec<(usize, usize)>,
+    last_used: u64,
+}
+
+/// Per-capture DTLS reassembly state, stored in `DissectorState.ext` under `"dtls"`.
+#[derive(Default)]
+pub(crate) struct DtlsState {
+    msgs: BTreeMap<ReasmKey, FragBuf>,
+    clock: u64,
+}
+
+enum PushResult {
+    Complete(Vec<u8>),
+    Pending,
+    Invalid,
+}
+
+fn push_fragment(
+    st: &mut DtlsState,
+    key: ReasmKey,
+    htype: u8,
+    total_len: usize,
+    frag_off: usize,
+    data: &[u8],
+) -> PushResult {
+    if total_len > MAX_REASM_MSG_LEN || data.len() > MAX_REASM_MSG_LEN {
+        return PushResult::Invalid;
+    }
+    let Some(end) = frag_off.checked_add(data.len()) else {
+        return PushResult::Invalid;
+    };
+    if end > total_len {
+        return PushResult::Invalid;
+    }
+
+    // Restart if an existing entry has inconsistent framing metadata.
+    if let Some(existing) = st.msgs.get(&key) {
+        if existing.htype != htype || existing.total_len != total_len {
+            st.msgs.remove(&key);
+        }
+    }
+    st.clock = st.clock.wrapping_add(1);
+    let clock = st.clock;
+    if !st.msgs.contains_key(&key) {
+        if st.msgs.len() >= MAX_REASM_MSGS {
+            // Deterministic eviction: least-recently-used, ties broken by key order.
+            let mut victim: Option<(u64, ReasmKey)> = None;
+            for (k, v) in st.msgs.iter() {
+                match victim {
+                    Some((t, _)) if t <= v.last_used => {}
+                    _ => victim = Some((v.last_used, *k)),
+                }
+            }
+            if let Some((_, k)) = victim {
+                st.msgs.remove(&k);
+            }
+        }
+        st.msgs.insert(
+            key,
+            FragBuf {
+                htype,
+                total_len,
+                buf: vec![0u8; total_len],
+                ranges: Vec::new(),
+                last_used: clock,
+            },
+        );
+    }
+
+    let complete = {
+        let entry = st.msgs.get_mut(&key).expect("inserted above");
+        entry.last_used = clock;
+        if !data.is_empty() {
+            entry.buf[frag_off..end].copy_from_slice(data);
+            entry.ranges.push((frag_off, end));
+            entry.ranges.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(entry.ranges.len());
+            for &(s, e) in &entry.ranges {
+                if let Some(last) = merged.last_mut() {
+                    if s <= last.1 {
+                        if e > last.1 {
+                            last.1 = e;
+                        }
+                        continue;
+                    }
+                }
+                merged.push((s, e));
+            }
+            entry.ranges = merged;
+        }
+        if total_len == 0 {
+            true
+        } else {
+            entry.ranges.len() == 1 && entry.ranges[0].0 == 0 && entry.ranges[0].1 == total_len
+        }
+    };
+    if complete {
+        let done = st.msgs.remove(&key).expect("entry present");
+        PushResult::Complete(done.buf)
+    } else {
+        PushResult::Pending
+    }
+}
+
+fn norm_v4_tagged(ip: [u8; 4]) -> [u8; 17] {
+    let mut out = [0u8; 17];
+    out[0] = 4;
+    out[1..5].copy_from_slice(&ip);
+    out
+}
+
+fn norm_v6_tagged(ip: &[u8]) -> [u8; 17] {
+    let mut out = [0u8; 17];
+    out[0] = 6;
+    // ip is always 16 bytes at this call site.
+    out[1..].copy_from_slice(&ip[..16]);
+    out
+}
+
+/// Parse the IPv4/IPv6 header at `l3` (after Ethernet/raw link framing) to get
+/// source/destination addresses. Returns None if it doesn't look like a direct
+/// IPv4/IPv6+UDP header pair.
+fn parse_l3_addrs(frame: &[u8], l3: usize, ethertype: u16) -> Option<([u8; 17], [u8; 17])> {
+    match ethertype {
+        0x0800 => {
+            let hdr = frame.get(l3..)?;
+            if hdr.len() < 20 || hdr[0] >> 4 != 4 {
+                return None;
+            }
+            let ihl = (hdr[0] & 0x0f) as usize * 4;
+            if ihl < 20 || hdr.len() < ihl || hdr[9] != 17 {
+                return None;
+            }
+            Some((norm_v4_tagged([hdr[12], hdr[13], hdr[14], hdr[15]]), norm_v4_tagged([hdr[16], hdr[17], hdr[18], hdr[19]])))
+        }
+        0x86dd => {
+            let hdr = frame.get(l3..)?;
+            if hdr.len() < 40 || hdr[0] >> 4 != 6 {
+                return None;
+            }
+            // Only direct UDP (no extension headers).
+            if hdr[6] != 17 {
+                return None;
+            }
+            Some((norm_v6_tagged(&hdr[8..24]), norm_v6_tagged(&hdr[24..40])))
+        }
+        _ => None,
+    }
+}
+
+/// Best-effort flow endpoints for the DTLS payload at `off` inside `frame`
+/// (which starts at the link layer when dissected through eth/ip/udp, or at the
+/// DTLS payload itself for direct unit-test calls). The UDP ports sit in the
+/// 8-byte UDP header immediately before `off`.
+fn frame_endpoints(frame: &[u8], off: usize) -> FlowBase {
+    let (sport, dport) = if off >= 8 && off <= frame.len() {
+        (
+            u16::from_be_bytes([frame[off - 8], frame[off - 7]]),
+            u16::from_be_bytes([frame[off - 6], frame[off - 5]]),
+        )
+    } else {
+        (0, 0)
+    };
+    let mut addrs: Option<([u8; 17], [u8; 17])> = None;
+    if frame.len() >= 14 {
+        let etype = u16::from_be_bytes([frame[12], frame[13]]);
+        if etype == 0x8100 && frame.len() >= 18 {
+            let inner = u16::from_be_bytes([frame[16], frame[17]]);
+            addrs = parse_l3_addrs(frame, 18, inner);
+        }
+        if addrs.is_none() {
+            addrs = parse_l3_addrs(frame, 14, etype);
+        }
+    }
+    if addrs.is_none() && !frame.is_empty() {
+        match frame[0] >> 4 {
+            4 => addrs = parse_l3_addrs(frame, 0, 0x0800),
+            6 => addrs = parse_l3_addrs(frame, 0, 0x86dd),
+            _ => {}
+        }
+    }
+    let (src, dst) = addrs.unwrap_or(([0u8; 17], [0u8; 17]));
+    FlowBase {
+        src,
+        dst,
+        sport,
+        dport,
+    }
+}
 
 fn content_type_name(t: u8) -> &'static str {
     match t {
@@ -264,7 +484,72 @@ fn set_info_best(info: &mut Option<(u8, String)>, prio: u8, s: String) {
     }
 }
 
-fn process_handshake(rec: &[u8], b: &mut PacketBuilder, info: &mut Option<(u8, String)>) {
+/// Emit SNI/ALPN/JA3 fields and info for a complete ClientHello body.
+fn emit_client_hello(
+    body: &[u8],
+    b: &mut PacketBuilder,
+    info: &mut Option<(u8, String)>,
+) {
+    if let Some(ch) = parse_client_hello(body) {
+        if let Some(ref s) = ch.sni {
+            b.field(
+                "dtls.handshake.extensions_server_name",
+                "Server Name",
+                FieldValue::Str(s.clone()),
+                s.clone(),
+            );
+        }
+        if !ch.alpn.is_empty() {
+            let joined = ch.alpn.join(",");
+            b.field(
+                "dtls.handshake.extensions_alpn_str",
+                "ALPN protocols",
+                FieldValue::Str(joined.clone()),
+                joined,
+            );
+        }
+        b.field(
+            "dtls.handshake.ja3",
+            "JA3 Fingerprint",
+            FieldValue::Str(ch.ja3.clone()),
+            ch.ja3.clone(),
+        );
+        let inf = match &ch.sni {
+            Some(s) => format!("Client Hello (SNI={})", s),
+            None => "Client Hello".to_string(),
+        };
+        set_info_best(info, 0, inf);
+    } else {
+        b.expert(
+            Severity::Note,
+            "Malformed",
+            "DTLS ClientHello truncated/malformed",
+        );
+        set_info_best(info, 1, "Client Hello".to_string());
+    }
+}
+
+/// Handle a complete (reassembled or unfragmented) handshake message body.
+fn handle_complete_message(
+    htype: u8,
+    body: &[u8],
+    b: &mut PacketBuilder,
+    info: &mut Option<(u8, String)>,
+) {
+    match htype {
+        1 => emit_client_hello(body, b, info),
+        2 => set_info_best(info, 0, "Server Hello".to_string()),
+        other => set_info_best(info, 1, handshake_type_name(other)),
+    }
+}
+
+fn process_handshake(
+    rec: &[u8],
+    b: &mut PacketBuilder,
+    info: &mut Option<(u8, String)>,
+    st: &mut DtlsState,
+    base: FlowBase,
+) {
     let mut pos = 0usize;
     while pos < rec.len() {
         if pos + HANDSHAKE_HDR_LEN > rec.len() {
@@ -280,7 +565,7 @@ fn process_handshake(rec: &[u8], b: &mut PacketBuilder, info: &mut Option<(u8, S
             Some(v) => v,
             None => return,
         };
-        // message_seq at pos+4..pos+6 (not emitted; no catalog field).
+        let msg_seq = u16_at(rec, pos + 4).unwrap_or(0);
         let frag_off = match u24_at(rec, pos + 6) {
             Some(v) => v,
             None => return,
@@ -314,56 +599,55 @@ fn process_handshake(rec: &[u8], b: &mut PacketBuilder, info: &mut Option<(u8, S
             FieldValue::U64(htype as u64),
             handshake_type_name(htype),
         );
-        match htype {
-            1 => {
-                if frag_off != 0 || frag_len != hlen {
-                    b.expert(
-                        Severity::Note,
-                        "Protocol",
-                        "DTLS ClientHello fragmented; not reassembled",
-                    );
-                    set_info_best(info, 1, "Client Hello (fragmented)".to_string());
-                } else if let Some(ch) = parse_client_hello(body) {
-                    if let Some(ref s) = ch.sni {
-                        b.field(
-                            "dtls.handshake.extensions_server_name",
-                            "Server Name",
-                            FieldValue::Str(s.clone()),
-                            s.clone(),
-                        );
-                    }
-                    if !ch.alpn.is_empty() {
-                        let joined = ch.alpn.join(",");
-                        b.field(
-                            "dtls.handshake.extensions_alpn_str",
-                            "ALPN protocols",
-                            FieldValue::Str(joined.clone()),
-                            joined,
-                        );
-                    }
-                    b.field(
-                        "dtls.handshake.ja3",
-                        "JA3 Fingerprint",
-                        FieldValue::Str(ch.ja3.clone()),
-                        ch.ja3.clone(),
-                    );
-                    let inf = match &ch.sni {
-                        Some(s) => format!("Client Hello (SNI={})", s),
-                        None => "Client Hello".to_string(),
-                    };
-                    set_info_best(info, 0, inf);
-                } else {
-                    b.expert(
-                        Severity::Note,
-                        "Malformed",
-                        "DTLS ClientHello truncated/malformed",
-                    );
-                    set_info_best(info, 1, "Client Hello".to_string());
+        if frag_off == 0 && frag_len == hlen {
+            // Unfragmented message: original direct-parse behavior.
+            handle_complete_message(htype, body, b, info);
+        } else {
+            let key = ReasmKey {
+                src: base.src,
+                dst: base.dst,
+                sport: base.sport,
+                dport: base.dport,
+                msg_seq,
+            };
+            match push_fragment(st, key, htype, hlen, frag_off, body) {
+                PushResult::Complete(msg) => {
+                    handle_complete_message(htype, &msg, b, info);
                 }
-            }
-            2 => set_info_best(info, 0, "Server Hello".to_string()),
-            other => {
-                set_info_best(info, 1, handshake_type_name(other));
+                PushResult::Pending => {
+                    if htype == 1 {
+                        b.expert(
+                            Severity::Note,
+                            "Protocol",
+                            "DTLS ClientHello fragmented; not reassembled",
+                        );
+                        set_info_best(info, 1, "Client Hello (fragmented)".to_string());
+                    } else {
+                        b.expert(
+                            Severity::Note,
+                            "Protocol",
+                            "DTLS handshake fragmented; not reassembled",
+                        );
+                        set_info_best(info, 1, handshake_type_name(htype));
+                    }
+                }
+                PushResult::Invalid => {
+                    if htype == 1 {
+                        b.expert(
+                            Severity::Note,
+                            "Malformed",
+                            "DTLS ClientHello fragment invalid",
+                        );
+                        set_info_best(info, 1, "Client Hello (fragmented)".to_string());
+                    } else {
+                        b.expert(
+                            Severity::Note,
+                            "Malformed",
+                            "DTLS handshake fragment invalid",
+                        );
+                        set_info_best(info, 1, handshake_type_name(htype));
+                    }
+                }
             }
         }
         pos = body_end;
@@ -403,6 +687,9 @@ pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
         end,
     );
 
+    let base = frame_endpoints(frame, off);
+    // Per-capture DTLS reassembly state lives in DissectorState.ext.
+    let st: &mut DtlsState = ctx.state.ext.get_or_default_mut::<DtlsState>("dtls");
     let mut pos = 0usize;
     let mut info: Option<(u8, String)> = None;
     while pos < p.len() {
@@ -449,7 +736,7 @@ pub fn dissect(ctx: &mut Ctx, frame: &[u8], off: usize, b: &mut PacketBuilder) {
         );
         let payload = &p[rec_start..rec_end];
         match ctype {
-            22 => process_handshake(payload, b, &mut info),
+            22 => process_handshake(payload, b, &mut info, st, base),
             23 => set_info_best(&mut info, 2, "Application Data".to_string()),
             21 => set_info_best(&mut info, 3, "Alert".to_string()),
             20 => set_info_best(&mut info, 4, "Change Cipher Spec".to_string()),
