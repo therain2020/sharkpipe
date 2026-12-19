@@ -8,6 +8,7 @@ members = [
     "crates/sharkpipe-lang",
     "crates/sharkpipe-cli",
     "crates/sharkpipe-mcp",
+    "crates/sharkpipe-wasm",
 ]
 
 [workspace.package]

@@ -439,10 +439,23 @@ fn hpack_literal(name: &str, value: &str) -> Vec<u8> {
 }
 
 fn grpc_request_headers(path: &str, content_type: &str) -> Vec<u8> {
+    grpc_request_headers_with(path, content_type, &[])
+}
+
+/// Same as `grpc_request_headers` plus arbitrary extra literal headers
+/// (e.g. `grpc-encoding`).
+fn grpc_request_headers_with(
+    path: &str,
+    content_type: &str,
+    extra: &[(&str, &str)],
+) -> Vec<u8> {
     let mut block = vec![0x83]; // indexed static 3 = :method POST
     block.extend(hpack_literal(":scheme", "http"));
     block.extend(hpack_literal(":path", path));
     block.extend(hpack_literal("content-type", content_type));
+    for (name, value) in extra {
+        block.extend(hpack_literal(name, value));
+    }
     frame(0x1, 0x4, 1, &block)
 }
 
@@ -833,4 +846,176 @@ fn grpc_detected_without_request_headers_via_response_content_type() {
     assert!(f5.has_protocol("grpc"));
     assert_eq!(u64_field(f5, "grpc.message_length"), 2);
     assert_eq!(str_field(f5, "grpc.message"), "3: 7");
+}
+
+// ---------------------------------------------------------------------------
+// gRPC gzip message encoding (M40)
+// ---------------------------------------------------------------------------
+
+// gzip (RFC 1952) of the 12-byte sample protobuf body
+// `08 96 01 12 07 74 65 73 74 69 6e 67` (field 1 = 150, field 2 = "testing"),
+// generated offline with Node's zlib.gzipSync.
+const GZIP_SAMPLE_PROTO: &str = "1f8b080000000000000ae398c628c45e925a5c9299970e002e06d55e0c000000";
+// gzip of the 2-byte response body `18 07` (field 3 = 7).
+const GZIP_SAMPLE_RESP: &str = "1f8b080000000000000a93600700051fa65d02000000";
+
+#[test]
+fn grpc_gzip_request_message_is_decompressed_and_decoded() {
+    let compressed = hex(GZIP_SAMPLE_PROTO);
+    let mut c = Conn::new(50140, 8080);
+    let mut client: Vec<u8> = Vec::new();
+    client.extend_from_slice(PREFACE);
+    client.extend_from_slice(&grpc_request_headers_with(
+        GRPC_PATH,
+        GRPC_CT,
+        &[("grpc-encoding", "gzip")],
+    ));
+    client.extend_from_slice(&frame(0x0, 0x0, 1, &grpc_message(1, &compressed)));
+    c.c2s(&client);
+    let cap = c.capture();
+
+    let f3 = pkt(&cap, 3);
+    assert!(f3.has_protocol("grpc"));
+    assert_eq!(u64_field(f3, "grpc.compressed_flag"), 1);
+    assert_eq!(str_field(f3, "grpc.encoding"), "gzip");
+    assert_eq!(u64_field(f3, "grpc.message_length"), compressed.len() as u64);
+    assert_eq!(str_field(f3, "grpc.message"), "1: 150, 2: \"testing\"");
+    assert_eq!(all_u64(f3, "grpc.proto_field_number"), vec![1, 2]);
+    assert_eq!(all_u64(f3, "grpc.proto_wire_type"), vec![0, 2]);
+    assert_eq!(
+        all_str(f3, "grpc.proto_value"),
+        vec!["150".to_string(), "\"testing\"".to_string()]
+    );
+    assert_eq!(f3.info, "gRPC message, 2 fields");
+    let layer = f3.layer("grpc").unwrap();
+    assert!(
+        !layer.expert.iter().any(|e| e.message.contains("failed")),
+        "unexpected expert note: {:?}",
+        layer.expert
+    );
+}
+
+#[test]
+fn grpc_gzip_response_uses_response_direction_encoding() {
+    let compressed = hex(GZIP_SAMPLE_RESP);
+    let mut c = Conn::new(50141, 8080);
+    // Request without grpc-encoding => identity; plain uncompressed message.
+    let mut client: Vec<u8> = Vec::new();
+    client.extend_from_slice(PREFACE);
+    client.extend_from_slice(&grpc_request_headers(GRPC_PATH, GRPC_CT));
+    client.extend_from_slice(&frame(0x0, 0x0, 1, &grpc_message(0, &sample_proto_body())));
+    c.c2s(&client);
+
+    // Response headers declare grpc-encoding: gzip.
+    let mut resp_headers = vec![0x88]; // :status 200
+    resp_headers.extend(hpack_literal("content-type", GRPC_CT));
+    resp_headers.extend(hpack_literal("grpc-encoding", "gzip"));
+    c.s2c(&frame(0x1, 0x4, 1, &resp_headers));
+    c.s2c(&frame(0x0, 0x1, 1, &grpc_message(1, &compressed)));
+    let cap = c.capture();
+
+    let f3 = pkt(&cap, 3);
+    assert_eq!(str_field(f3, "grpc.encoding"), "identity");
+    assert_eq!(str_field(f3, "grpc.message"), "1: 150, 2: \"testing\"");
+
+    let f5 = pkt(&cap, 5);
+    assert!(f5.has_protocol("grpc"));
+    assert_eq!(u64_field(f5, "grpc.compressed_flag"), 1);
+    assert_eq!(str_field(f5, "grpc.encoding"), "gzip");
+    assert_eq!(u64_field(f5, "grpc.message_length"), compressed.len() as u64);
+    assert_eq!(str_field(f5, "grpc.message"), "3: 7");
+    assert_eq!(all_u64(f5, "grpc.proto_field_number"), vec![3]);
+    assert_eq!(all_u64(f5, "grpc.proto_wire_type"), vec![0]);
+    assert_eq!(all_str(f5, "grpc.proto_value"), vec!["7".to_string()]);
+    assert_eq!(f5.info, "gRPC message, 1 fields");
+}
+
+#[test]
+fn grpc_gzip_header_is_case_insensitive_and_list_uses_first_entry() {
+    let compressed = hex(GZIP_SAMPLE_PROTO);
+    let mut c = Conn::new(50144, 8080);
+    let mut client: Vec<u8> = Vec::new();
+    client.extend_from_slice(PREFACE);
+    client.extend_from_slice(&grpc_request_headers_with(
+        GRPC_PATH,
+        GRPC_CT,
+        &[("Grpc-Encoding", " GZIP, identity")],
+    ));
+    client.extend_from_slice(&frame(0x0, 0x0, 1, &grpc_message(1, &compressed)));
+    c.c2s(&client);
+    let cap = c.capture();
+    let f3 = pkt(&cap, 3);
+    assert_eq!(str_field(f3, "grpc.encoding"), "gzip");
+    assert_eq!(str_field(f3, "grpc.message"), "1: 150, 2: \"testing\"");
+}
+
+#[test]
+fn grpc_corrupt_gzip_emits_note_and_skips_protobuf_decode() {
+    let mut bad = hex(GZIP_SAMPLE_PROTO);
+    let n = bad.len();
+    bad[n - 1] ^= 0xff; // corrupt ISIZE trailer
+    let mut c = Conn::new(50142, 8080);
+    let mut client: Vec<u8> = Vec::new();
+    client.extend_from_slice(PREFACE);
+    client.extend_from_slice(&grpc_request_headers_with(
+        GRPC_PATH,
+        GRPC_CT,
+        &[("grpc-encoding", "gzip")],
+    ));
+    client.extend_from_slice(&frame(0x0, 0x0, 1, &grpc_message(1, &bad)));
+    c.c2s(&client);
+    let cap = c.capture();
+    let f3 = pkt(&cap, 3);
+    assert!(f3.has_protocol("grpc"));
+    assert_eq!(u64_field(f3, "grpc.compressed_flag"), 1);
+    assert_eq!(str_field(f3, "grpc.encoding"), "gzip");
+    assert!(f3.fields("grpc.message").next().is_none());
+    assert!(f3.fields("grpc.proto_field_number").next().is_none());
+    let layer = f3.layer("grpc").unwrap();
+    assert!(layer
+        .expert
+        .iter()
+        .any(|e| e.severity == Severity::Note && e.message.contains("decompression failed")));
+
+    // Truncated gzip stream (header only) -> same graceful note path.
+    let mut c = Conn::new(50145, 8080);
+    let mut client: Vec<u8> = Vec::new();
+    client.extend_from_slice(PREFACE);
+    client.extend_from_slice(&grpc_request_headers_with(
+        GRPC_PATH,
+        GRPC_CT,
+        &[("grpc-encoding", "gzip")],
+    ));
+    client.extend_from_slice(&frame(0x0, 0x0, 1, &grpc_message(1, &[0x1f, 0x8b, 0x08])));
+    c.c2s(&client);
+    let cap2 = c.capture();
+    let f3b = pkt(&cap2, 3);
+    assert!(f3b.fields("grpc.message").next().is_none());
+    assert!(f3b
+        .layer("grpc")
+        .unwrap()
+        .expert
+        .iter()
+        .any(|e| e.message.contains("decompression failed")));
+
+    // Unsupported encoding: flag=1 payload stays undecoded with the generic note.
+    let mut c = Conn::new(50143, 8080);
+    let mut client: Vec<u8> = Vec::new();
+    client.extend_from_slice(PREFACE);
+    client.extend_from_slice(&grpc_request_headers_with(
+        GRPC_PATH,
+        GRPC_CT,
+        &[("grpc-encoding", "deflate")],
+    ));
+    client.extend_from_slice(&frame(0x0, 0x0, 1, &grpc_message(1, &[1, 2, 3, 4])));
+    c.c2s(&client);
+    let cap3 = c.capture();
+    let f3c = pkt(&cap3, 3);
+    assert_eq!(str_field(f3c, "grpc.encoding"), "deflate");
+    assert!(f3c.fields("grpc.message").next().is_none());
+    let layer = f3c.layer("grpc").unwrap();
+    assert!(layer
+        .expert
+        .iter()
+        .any(|e| e.severity == Severity::Note && e.message.contains("compressed message")));
 }

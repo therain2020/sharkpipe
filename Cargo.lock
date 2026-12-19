@@ -284,6 +284,15 @@ name = "sharkpipe-tlsdecrypt"
 version = "0.5.0"
 
 [[package]]
+name = "sharkpipe-wasm"
+version = "0.5.0"
+dependencies = [
+ "serde_json",
+ "sharkpipe-core",
+ "sharkpipe-lang",
+]
+
+[[package]]
 name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

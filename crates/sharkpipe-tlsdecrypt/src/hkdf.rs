@@ -56,6 +56,16 @@ pub fn hkdf_expand_label(
     hkdf_expand(hash, secret, &info, len)
 }
 
+/// QUIC key update (RFC 9001 section 6.1):
+/// secret_{N+1} = HKDF-Expand-Label(secret_N, "quic ku", "", Hash.length).
+pub fn quic_ku_secret(hash: HashAlg, secret: &[u8]) -> Vec<u8> {
+    let len = match hash {
+        HashAlg::Sha256 => 32,
+        HashAlg::Sha384 => 48,
+    };
+    hkdf_expand_label(hash, secret, "quic ku", &[], len)
+}
+
 /// TLS 1.3 traffic-secret -> (key, iv).
 pub fn tls13_key_iv(hash: HashAlg, secret: &[u8], key_len: usize) -> (Vec<u8>, [u8; 12]) {
     let key = hkdf_expand_label(hash, secret, "key", &[], key_len);

@@ -100,17 +100,26 @@ fn write_tiny_capture() -> PathBuf {
         })
         .collect();
     let bytes = write_pcapng(&raw);
+    let path = std::env::temp_dir().join(format!(
+        "sharkpipe-cli-test-{}.pcapng",
+        unique_suffix()
+    ));
+    std::fs::write(&path, &bytes).expect("write temp pcapng");
+    path
+}
+
+/// Process-unique temp-name suffix (pid + monotonic nanos + per-process
+/// counter). The counter is needed because two test threads can call
+/// `SystemTime::now()` in the same clock tick on Windows and would otherwise
+/// collide on the same temp file.
+fn unique_suffix() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "sharkpipe-cli-test-{}-{}.pcapng",
-        std::process::id(),
-        nanos
-    ));
-    std::fs::write(&path, &bytes).expect("write temp pcapng");
-    path
+    format!("{}-{}-{}", std::process::id(), nanos, n)
 }
 
 #[test]
@@ -313,7 +322,7 @@ fn key_flag_is_parsed_and_threaded_into_open() {
     let path = write_tiny_capture();
     let path_str = path.to_string_lossy().to_string();
     let pem_path =
-        std::env::temp_dir().join(format!("sharkpipe-cli-test-key-{}.pem", std::process::id()));
+        std::env::temp_dir().join(format!("sharkpipe-cli-test-key-{}.pem", unique_suffix()));
     std::fs::write(
         &pem_path,
         "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34GkxFhD90vcN\n-----END RSA PRIVATE KEY-----\n",

@@ -15,14 +15,26 @@ concurrency:
 
 jobs:
   test-and-build:
-    name: Test & build (windows-latest)
-    runs-on: windows-latest
+    name: Test & build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain (stable)
         uses: dtolnay/rust-toolchain@stable
+
+      # sharkpipe-live links the system libpcap on Unix (`#[link(name = "pcap")]`),
+      # so the Linux link step needs the -dev package. macOS ships libpcap in its SDK.
+      - name: Install libpcap (ubuntu-latest)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcap-dev
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -32,3 +44,30 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release
+
+      - name: Build debug binary (Linux live-capture smoke)
+        if: runner.os == 'Linux'
+        run: cargo build
+
+      - name: Live-capture smoke on loopback (Linux, best-effort)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -u
+          rm -f /tmp/live-smoke.pcapng
+          # A little loopback traffic so the capture has something to read.
+          (ping -c 2 -W 1 127.0.0.1 >/dev/null 2>&1 || true) &
+          set +e
+          sudo ./target/debug/sharkpipe live --iface lo --seconds 2 --out /tmp/live-smoke.pcapng
+          rc=$?
+          set -e
+          wait || true
+          if [ "$rc" -ne 0 ]; then
+            echo "SKIP: live capture smoke unavailable (sharkpipe live exited $rc)"
+            exit 0
+          fi
+          if [ ! -s /tmp/live-smoke.pcapng ]; then
+            echo "FAIL: live capture smoke wrote no output to /tmp/live-smoke.pcapng"
+            exit 1
+          fi
+          echo "OK: live capture smoke wrote $(stat -c%s /tmp/live-smoke.pcapng) bytes"

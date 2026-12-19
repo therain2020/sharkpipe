@@ -72,8 +72,8 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
-pub fn export(capture: &Capture, req: &ExportRequest) -> Result<ExportResult, CaptureError> {
-    let path = std::path::Path::new(req.path);
+/// Build the export payload in memory (no filesystem access; wasm-friendly).
+pub fn export_bytes(capture: &Capture, req: &ExportRequest) -> Result<Vec<u8>, CaptureError> {
     let data: Vec<u8> = match req.format {
         ExportFormat::Pcapng => {
             let selected: Vec<_> = match req.selection {
@@ -158,7 +158,12 @@ pub fn export(capture: &Capture, req: &ExportRequest) -> Result<ExportResult, Ca
                 .into_bytes()
         }
     };
-    std::fs::write(path, &data)?;
+    Ok(data)
+}
+
+pub fn export(capture: &Capture, req: &ExportRequest) -> Result<ExportResult, CaptureError> {
+    let data = export_bytes(capture, req)?;
+    std::fs::write(std::path::Path::new(req.path), &data)?;
     Ok(ExportResult {
         path: req.path.to_string(),
         bytes_written: data.len(),

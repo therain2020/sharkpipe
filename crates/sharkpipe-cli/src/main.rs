@@ -1,5 +1,7 @@
 //! sharkpipe CLI — eval / inspect / summary / list / tshark / mcp.
 
+mod sarif;
+
 use clap::{CommandFactory, Parser, Subcommand};
 use sharkpipe_core::{Capture, CompiledFilter, Packet};
 use sharkpipe_lang::{Output, Session};
@@ -15,6 +17,9 @@ struct Cli {
     /// RSA private key PEM used to decrypt RSA key-exchange TLS streams
     #[arg(long = "key", global = true, value_name = "PEM")]
     key: Option<String>,
+    /// Cap text output to roughly N tokens (chars/4 heuristic, deterministic truncation)
+    #[arg(long = "max-tokens", global = true, value_name = "N")]
+    max_tokens: Option<usize>,
     #[command(subcommand)]
     command: Command,
 }
@@ -50,6 +55,15 @@ enum Command {
         /// Print structured JSON data instead of text
         #[arg(long)]
         json: bool,
+        /// Output format: text (default), json, or sarif (CI mode; M38)
+        #[arg(long, value_name = "FORMAT")]
+        format: Option<String>,
+        /// Exit 2 if any finding has this severity or higher: info, low, medium (CI mode; M38)
+        #[arg(long, value_name = "SEV")]
+        fail_on_severity: Option<String>,
+        /// Exit 2 if any of these comma-separated finding categories match (CI mode; M38)
+        #[arg(long, value_name = "CATS")]
+        fail_on: Option<String>,
     },
     /// List frames from a capture
     List {
@@ -165,14 +179,17 @@ fn fail(msg: &str) -> ! {
     std::process::exit(1);
 }
 
-fn print_output(out: &Output, json: bool) {
+fn print_output(out: &Output, json: bool, max_tokens: Option<usize>) {
     if json {
         match serde_json::to_string_pretty(&out.data) {
             Ok(s) => println!("{}", s),
             Err(e) => fail(&format!("failed to serialize output data: {}", e)),
         }
     } else {
-        println!("{}", out.text);
+        match sharkpipe_lang::budget::apply_budget(&out.text, max_tokens) {
+            Ok((text, _truncated)) => println!("{}", text),
+            Err(e) => fail(&e),
+        }
     }
 }
 
@@ -186,12 +203,12 @@ fn session_with_key(key: Option<&str>) -> Session {
 
 /// Evaluate a script and print every top-level statement's output in order
 /// (single-statement output is byte-identical to the old behavior).
-fn eval_script(src: &str, strict: bool, json: bool, key: Option<&str>) {
+fn eval_script(src: &str, strict: bool, json: bool, key: Option<&str>, max_tokens: Option<usize>) {
     let mut session = session_with_key(key);
     match session.eval_all(src, strict) {
         Ok(outputs) => {
             let out = sharkpipe_lang::combine_outputs(&outputs);
-            print_output(&out, json);
+            print_output(&out, json, max_tokens);
         }
         Err(e) => fail(&e.to_string()),
     }
@@ -199,10 +216,10 @@ fn eval_script(src: &str, strict: bool, json: bool, key: Option<&str>) {
 
 /// Evaluate an internally built script (`summary`, `list`, `live --summary`)
 /// and print only the final command's output, as before.
-fn eval_script_last(src: &str, strict: bool, json: bool, key: Option<&str>) {
+fn eval_script_last(src: &str, strict: bool, json: bool, key: Option<&str>, max_tokens: Option<usize>) {
     let mut session = session_with_key(key);
     match session.eval(src, strict) {
-        Ok(out) => print_output(&out, json),
+        Ok(out) => print_output(&out, json, max_tokens),
         Err(e) => fail(&e.to_string()),
     }
 }
@@ -311,6 +328,7 @@ fn run_tshark(
 
 fn main() {
     let cli = Cli::parse();
+    let max_tokens = cli.max_tokens;
     if let Some(keylog) = cli.keylog.as_deref() {
         // Session::open reads SSLKEYLOGFILE as the default keylog source.
         std::env::set_var("SSLKEYLOGFILE", keylog);
@@ -358,18 +376,37 @@ fn main() {
                     )
                     .exit();
             };
-            eval_script(&src, strict, json, key_pem.as_deref());
+            eval_script(&src, strict, json, key_pem.as_deref(), max_tokens);
         }
         Command::Inspect { topic } => {
             let session = Session::new();
             match session.inspect(topic.as_deref()) {
-                Ok(text) => println!("{}", text),
+                Ok(text) => match sharkpipe_lang::budget::apply_budget(&text, max_tokens) {
+                    Ok((text, _truncated)) => println!("{}", text),
+                    Err(e) => fail(&e),
+                },
                 Err(e) => fail(&e.to_string()),
             }
         }
-        Command::Summary { file, json } => {
+        Command::Summary {
+            file,
+            json,
+            format,
+            fail_on_severity,
+            fail_on,
+        } => {
+            if format.is_some() || fail_on_severity.is_some() || fail_on.is_some() {
+                sarif::run_summary_ci(
+                    &file,
+                    format.as_deref(),
+                    fail_on_severity.as_deref(),
+                    fail_on.as_deref(),
+                    key_pem.as_deref(),
+                );
+                return;
+            }
             let src = format!("open(\"{}\") | summary()", escape_script_string(&file));
-            eval_script_last(&src, false, json, key_pem.as_deref());
+            eval_script_last(&src, false, json, key_pem.as_deref(), max_tokens);
         }
         Command::List {
             file,
@@ -395,7 +432,7 @@ fn main() {
             }
             src.push_str(&format!(" | select({})", field_list.join(", ")));
             src.push_str(&format!(" | limit({})", limit));
-            eval_script_last(&src, false, json, key_pem.as_deref());
+            eval_script_last(&src, false, json, key_pem.as_deref(), max_tokens);
         }
         Command::Tshark {
             read,
@@ -522,7 +559,7 @@ fn main() {
                                 let p = f.path.to_string_lossy();
                                 let src =
                                     format!("open(\"{}\") | summary()", escape_script_string(&p));
-                                eval_script_last(&src, false, false, key_pem.as_deref());
+                                eval_script_last(&src, false, false, key_pem.as_deref(), max_tokens);
                             }
                         }
                     }
@@ -538,7 +575,7 @@ fn main() {
                         if summary {
                             let src =
                                 format!("open(\"{}\") | summary()", escape_script_string(&out));
-                            eval_script_last(&src, false, false, key_pem.as_deref());
+                            eval_script_last(&src, false, false, key_pem.as_deref(), max_tokens);
                         }
                     }
                     Err(e) => fail(&e.to_string()),

@@ -203,7 +203,13 @@ fn handle_tool_call(
                 Err(msg) => return Ok(tool_error(&msg)),
             };
             Ok(match session.inspect(topic.as_deref()) {
-                Ok(text) => tool_ok(&text),
+                Ok(text) => match sharkpipe_lang::budget::apply_budget(
+                    &text,
+                    session.token_budget(),
+                ) {
+                    Ok((text, _truncated)) => tool_ok(&text),
+                    Err(e) => tool_error(&format!("error: {}", e)),
+                },
                 Err(e) => tool_error(&format!("error: {}", e)),
             })
         }

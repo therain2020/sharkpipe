@@ -154,8 +154,12 @@ fn live_invalid_filter_on_real_device() {
         return;
     }
     let out_path = std::env::temp_dir().join(format!(
-        "sharkpipe-cli-live-filter-{}.pcapng",
-        std::process::id()
+        "sharkpipe-cli-live-filter-{}-{}.pcapng",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     let out_str = out_path.to_string_lossy().to_string();
     let out = run(&[

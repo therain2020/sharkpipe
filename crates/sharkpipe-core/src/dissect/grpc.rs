@@ -7,6 +7,9 @@
 //! a 5-byte prefix (1-byte compressed flag + 4-byte big-endian message length)
 //! followed by the message; multiple messages may concatenate on a stream.
 //! Complete messages are decoded schema-lessly with [`super::protobuf`].
+//! When a direction's headers declare `grpc-encoding: gzip`, messages with
+//! `compressed_flag == 1` are gunzipped (RFC 1952) before protobuf decoding;
+//! the encoding is reported as `grpc.encoding` (`gzip` / `identity`).
 
 use crate::dissect::http2::{collect_streams, H2StreamView};
 use crate::dissect::protobuf;
@@ -50,17 +53,78 @@ pub fn dissect_stream(c2s: &ByteStream, s2c: &ByteStream, out: &mut Vec<StreamEv
             continue;
         }
         if let Some(cs) = cs {
-            dissect_direction_data(c2s, cs, out);
+            let enc = resolve_encoding(&cs.headers);
+            dissect_direction_data(c2s, cs, &enc, out);
         }
         if let Some(ss) = ss {
-            dissect_direction_data(s2c, ss, out);
+            let enc = resolve_encoding(&ss.headers);
+            dissect_direction_data(s2c, ss, &enc, out);
         }
     }
 }
 
+/// Per-direction message encoding from the `grpc-encoding` header (gRPC allow a
+/// comma-separated list; the first entry is the one used). Absent header means
+/// `identity`.
+fn resolve_encoding(headers: &[(String, String)]) -> String {
+    match header_value(headers, "grpc-encoding") {
+        Some(v) => {
+            let first = v.split(',').next().unwrap_or("").trim().to_ascii_lowercase();
+            if first.is_empty() {
+                "identity".to_string()
+            } else {
+                first
+            }
+        }
+        None => "identity".to_string(),
+    }
+}
+
+/// Decode a protobuf body and emit `grpc.message` + flat `grpc.proto_*` fields.
+fn emit_protobuf(ev: &mut StreamEvent, body: &[u8]) {
+    let fields = protobuf::decode_message(body);
+    let mut summary = protobuf::format_message(&fields, 0);
+    if summary.chars().count() > MAX_MESSAGE_DISPLAY {
+        summary = summary.chars().take(MAX_MESSAGE_DISPLAY - 3).collect::<String>() + "...";
+    }
+    ev.field(
+        "grpc.message",
+        "Message",
+        FieldValue::Str(summary.clone()),
+        summary,
+    );
+    let flat = protobuf::flatten_fields(&fields, 0, MAX_PROTO_FIELDS);
+    for (number, wire_type, value) in &flat {
+        ev.field(
+            "grpc.proto_field_number",
+            "Field Number",
+            FieldValue::U64(*number),
+            number.to_string(),
+        );
+        ev.field(
+            "grpc.proto_wire_type",
+            "Wire Type",
+            FieldValue::U64(*wire_type),
+            format!("{} ({})", protobuf::wire_type_name(*wire_type), wire_type),
+        );
+        ev.field(
+            "grpc.proto_value",
+            "Value",
+            FieldValue::Str(value.clone()),
+            value.clone(),
+        );
+    }
+    ev.set_info(format!("gRPC message, {} fields", fields.len()));
+}
+
 /// Split one direction's DATA payloads for a stream into gRPC messages and emit
 /// events at each message's completing frame.
-fn dissect_direction_data(stream: &ByteStream, view: &H2StreamView, out: &mut Vec<StreamEvent>) {
+fn dissect_direction_data(
+    stream: &ByteStream,
+    view: &H2StreamView,
+    encoding: &str,
+    out: &mut Vec<StreamEvent>,
+) {
     if view.data.is_empty() {
         return;
     }
@@ -113,45 +177,28 @@ fn dissect_direction_data(stream: &ByteStream, view: &H2StreamView, out: &mut Ve
             compressed.to_string(),
         );
         ev.field(
+            "grpc.encoding",
+            "Message Encoding",
+            FieldValue::Str(encoding.to_string()),
+            encoding.to_string(),
+        );
+        ev.field(
             "grpc.message_length",
             "Message Length",
             FieldValue::U64(len as u64),
             len.to_string(),
         );
         if compressed == 0 {
-            let fields = protobuf::decode_message(msg);
-            let mut summary = protobuf::format_message(&fields, 0);
-            if summary.chars().count() > MAX_MESSAGE_DISPLAY {
-                summary = summary.chars().take(MAX_MESSAGE_DISPLAY - 3).collect::<String>() + "...";
+            emit_protobuf(&mut ev, msg);
+        } else if encoding == "gzip" {
+            match crate::inflate::gzip_decompress(msg) {
+                Ok(plain) => emit_protobuf(&mut ev, &plain),
+                Err(err) => {
+                    let note = format!("gRPC gzip decompression failed: {}", err);
+                    ev.expert(Severity::Note, "Malformed", &note);
+                    ev.set_info(format!("gRPC message, {} bytes (compressed, decode failed)", len));
+                }
             }
-            ev.field(
-                "grpc.message",
-                "Message",
-                FieldValue::Str(summary.clone()),
-                summary,
-            );
-            let flat = protobuf::flatten_fields(&fields, 0, MAX_PROTO_FIELDS);
-            for (number, wire_type, value) in &flat {
-                ev.field(
-                    "grpc.proto_field_number",
-                    "Field Number",
-                    FieldValue::U64(*number),
-                    number.to_string(),
-                );
-                ev.field(
-                    "grpc.proto_wire_type",
-                    "Wire Type",
-                    FieldValue::U64(*wire_type),
-                    format!("{} ({})", protobuf::wire_type_name(*wire_type), wire_type),
-                );
-                ev.field(
-                    "grpc.proto_value",
-                    "Value",
-                    FieldValue::Str(value.clone()),
-                    value.clone(),
-                );
-            }
-            ev.set_info(format!("gRPC message, {} fields", fields.len()));
         } else {
             ev.expert(
                 Severity::Note,

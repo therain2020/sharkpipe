@@ -1,0 +1,18 @@
+[package]
+name = "sharkpipe-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde_json = { workspace = true }
+sharkpipe-core = { path = "../sharkpipe-core" }
+sharkpipe-lang = { path = "../sharkpipe-lang" }

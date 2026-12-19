@@ -3,9 +3,11 @@
 //! Supports long and short headers, Initial key derivation + decryption
 //! (QUIC v1 and v2), header protection removal, CRYPTO frame reassembly into
 //! TLS handshake messages (ClientHello SNI/ALPN/ciphers/JA3 fields attached to
-//! the `quic` layer), and keylog-based Handshake/1-RTT decryption (secrets come
-//! from `CaptureOptions` via `ctx.state.keylog`, looked up by the client_random
-//! seen in the Initial ClientHello).
+//! the `quic` layer), and keylog-based 0-RTT/Handshake/1-RTT decryption (secrets
+//! come from `CaptureOptions` via `ctx.state.keylog`, looked up by the
+//! client_random seen in the Initial ClientHello). 0-RTT packets use the
+//! client early secret; 1-RTT short-header packets track the Key Phase bit per
+//! direction and follow RFC 9001 §6 key updates (emits `quic.key_phase`).
 //!
 //! Per-capture connection state lives in `ctx.state.ext` (`QuicState`, key
 //! `"quic"`). STREAM frames are reassembled per connection; HTTP/3 frames
@@ -18,7 +20,9 @@ use super::{data, h3, Ctx, PacketBuilder};
 use crate::bytes::hex;
 use crate::types::{FieldValue, Severity};
 use md5::{Digest, Md5};
-use sharkpipe_tlsdecrypt::{hkdf_expand_label, hkdf_extract, AeadAlg, HashAlg, KeyLog};
+use sharkpipe_tlsdecrypt::{
+    hkdf_expand_label, hkdf_extract, quic_ku_secret, AeadAlg, HashAlg, KeyLog,
+};
 use std::collections::BTreeMap;
 
 const V1: u32 = 0x0000_0001;
@@ -193,8 +197,13 @@ struct ConnState {
     client_random: Option<Vec<u8>>,
     hs_secrets: Option<SecretPair>,
     app_secrets: Option<SecretPair>,
-    /// Largest decoded packet number per (level 0=Initial/1=Handshake/2=1-RTT, dir).
-    largest_pn: [[Option<u64>; 2]; 3],
+    /// TLS 1.3 early secret for 0-RTT (client -> server only), from keylog
+    /// `CLIENT_EARLY_TRAFFIC_SECRET`.
+    early_secret: Option<Vec<u8>>,
+    /// 1-RTT key state (per direction, tracks key-phase generations).
+    app_state: Option<AppState>,
+    /// Largest decoded packet number per (level 0=Initial/1=Handshake/2=1-RTT/3=0-RTT, dir).
+    largest_pn: [[Option<u64>; 2]; 4],
     streams: BTreeMap<u64, StreamState>,
     sni: Option<String>,
     alpn: Option<String>,
@@ -327,6 +336,24 @@ fn keys_from_secret_pair(pair: &SecretPair, version: u32) -> Vec<PacketKeys> {
         .collect()
 }
 
+/// Keys derived from a single client secret (0-RTT early data): both sides of
+/// the `PacketKeys` share the secret; only the client (dir 0) direction is
+/// ever tried for 0-RTT packets.
+fn keys_from_client_secret(secret: &[u8], version: u32) -> Vec<PacketKeys> {
+    let (hash, algs): (HashAlg, &[AeadAlg]) = match secret.len() {
+        48 => (HashAlg::Sha384, &[AeadAlg::Aes256Gcm]),
+        32 => (
+            HashAlg::Sha256,
+            &[AeadAlg::Aes128Gcm, AeadAlg::ChaCha20Poly1305],
+        ),
+        _ => return Vec::new(),
+    };
+    let labels = version_labels(version);
+    algs.iter()
+        .map(|alg| packet_keys_from_secrets(hash, *alg, secret, secret, labels))
+        .collect()
+}
+
 fn candidate_keys(conn: &ConnState, level: usize, version: u32) -> Vec<PacketKeys> {
     match level {
         0 => derive_initial_keys(&conn.initial_dcid, version)
@@ -340,8 +367,212 @@ fn candidate_keys(conn: &ConnState, level: usize, version: u32) -> Vec<PacketKey
             Some(p) => keys_from_secret_pair(p, version),
             None => Vec::new(),
         },
+        3 => match &conn.early_secret {
+            Some(s) => keys_from_client_secret(s, version),
+            None => Vec::new(),
+        },
         _ => Vec::new(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 1-RTT key phase / key update state (RFC 9001 section 6)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct GenKey {
+    alg: AeadAlg,
+    key: Vec<u8>,
+    iv: [u8; 12],
+}
+
+/// Per-direction 1-RTT key state. The header protection key is derived from
+/// the initial traffic secret and stays constant across key updates
+/// (RFC 9001 section 6.1); only the AEAD key/IV change.
+#[derive(Clone)]
+struct AppDirState {
+    hash: HashAlg,
+    version: u32,
+    /// (AEAD alg, hp key) candidate pairs fixed for the connection.
+    hp: Vec<(AeadAlg, Vec<u8>)>,
+    /// Current key-phase generation (0-based; phase bit = generation % 2).
+    generation: u32,
+    /// Traffic secret for the current generation.
+    secret: Vec<u8>,
+    /// Traffic secret for the previous generation (reordered packets).
+    prev_secret: Option<Vec<u8>>,
+}
+
+impl AppDirState {
+    fn algs(&self) -> &'static [AeadAlg] {
+        match self.hash {
+            HashAlg::Sha384 => &[AeadAlg::Aes256Gcm],
+            HashAlg::Sha256 => &[AeadAlg::Aes128Gcm, AeadAlg::ChaCha20Poly1305],
+        }
+    }
+
+    fn keys_for_secret(&self, secret: &[u8]) -> Vec<GenKey> {
+        let labels = version_labels(self.version);
+        self.algs()
+            .iter()
+            .map(|&alg| {
+                let kl = alg.key_len();
+                let key = hkdf_expand_label(self.hash, secret, labels.0, &[], kl);
+                let ivv = hkdf_expand_label(self.hash, secret, labels.1, &[], 12);
+                let mut iv = [0u8; 12];
+                let n = ivv.len().min(12);
+                iv[..n].copy_from_slice(&ivv[..n]);
+                GenKey { alg, key, iv }
+            })
+            .collect()
+    }
+
+    fn next_secret(&self, secret: &[u8]) -> Vec<u8> {
+        quic_ku_secret(self.hash, secret)
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    /// Index 0 = client -> server, 1 = server -> client.
+    dirs: [AppDirState; 2],
+}
+
+fn make_app_dir(secret: &[u8]) -> Option<AppDirState> {
+    let (hash, algs): (HashAlg, &[AeadAlg]) = match secret.len() {
+        48 => (HashAlg::Sha384, &[AeadAlg::Aes256Gcm]),
+        32 => (
+            HashAlg::Sha256,
+            &[AeadAlg::Aes128Gcm, AeadAlg::ChaCha20Poly1305],
+        ),
+        _ => return None,
+    };
+    let labels = version_labels(V1);
+    let hp = algs
+        .iter()
+        .map(|&alg| {
+            let kl = alg.key_len();
+            (alg, hkdf_expand_label(hash, secret, labels.2, &[], kl))
+        })
+        .collect();
+    Some(AppDirState {
+        hash,
+        version: V1,
+        hp,
+        generation: 0,
+        secret: secret.to_vec(),
+        prev_secret: None,
+    })
+}
+
+fn make_app_state(pair: &SecretPair) -> Option<AppState> {
+    Some(AppState {
+        dirs: [
+            make_app_dir(&pair.client)?,
+            make_app_dir(&pair.server)?,
+        ],
+    })
+}
+
+/// Strip short-header protection and AEAD-open a 1-RTT packet, following the
+/// Key Phase bit (RFC 9001 section 6). Returns the decrypted packet and the
+/// unprotected Key Phase bit.
+///
+/// State machine per direction: generation N has phase bit N % 2. On each
+/// packet we remove header protection using the fixed hp key, read the Key
+/// Phase bit, and try candidate generations whose parity matches the bit, in
+/// order: current (N), next (N+1), next+1 (N+2, bounded +2 ahead), previous
+/// (N-1, to tolerate reordered packets). A successful match at N+1 or N+2
+/// advances the generation; a previous-generation hit leaves state untouched.
+fn try_decrypt_1rtt(
+    conn: &mut ConnState,
+    pkt: &[u8],
+    pn_offset: usize,
+) -> Option<(Decrypted, bool)> {
+    if conn.app_state.is_none() {
+        return None;
+    }
+    let sample_end = pn_offset.checked_add(20)?;
+    if sample_end > pkt.len() {
+        return None;
+    }
+    let sample = &pkt[pn_offset + 4..pn_offset + 20];
+
+    for dir in 0..2usize {
+        let dstate = conn.app_state.as_ref()?.dirs[dir].clone();
+        for (hp_alg, hp_key) in &dstate.hp {
+            let mask = hp_mask(hp_key, *hp_alg, sample);
+            // Short header: the 5 least significant bits are masked.
+            let first = pkt[0] ^ (mask[0] & 0x1f);
+            let pn_len = ((first & 0x03) as usize) + 1;
+            if pn_offset + pn_len > pkt.len() {
+                continue;
+            }
+            let mut hdr = Vec::with_capacity(pn_offset + pn_len);
+            hdr.extend_from_slice(&pkt[..pn_offset]);
+            hdr[0] = first;
+            let mut trunc: u64 = 0;
+            for i in 0..pn_len {
+                let byte = pkt[pn_offset + i] ^ mask[1 + i];
+                trunc = (trunc << 8) | byte as u64;
+                hdr.push(byte);
+            }
+            let phase = first & 0x04 != 0;
+            let largest = conn.largest_pn[2][dir];
+            let pn = decode_pn(trunc, pn_len * 8, largest);
+            let Some(ct) = pkt.get(pn_offset + pn_len..) else {
+                continue;
+            };
+
+            let g = dstate.generation;
+            let s0 = dstate.secret.clone();
+            let s1 = dstate.next_secret(&s0);
+            let s2 = dstate.next_secret(&s1);
+            let mut candidates: Vec<(u32, Vec<u8>)> = Vec::with_capacity(4);
+            // Current, +1, +2 ahead (bounded), then previous generation.
+            for (gen, secret) in [(g, &s0), (g + 1, &s1), (g + 2, &s2)] {
+                if (gen % 2 == 1) == phase {
+                    candidates.push((gen, secret.clone()));
+                }
+            }
+            if let Some(prev) = &dstate.prev_secret {
+                if g >= 1 && ((g - 1) % 2 == 1) == phase {
+                    candidates.push((g - 1, prev.clone()));
+                }
+            }
+
+            for (gen, secret) in candidates {
+                let keys = dstate.keys_for_secret(&secret);
+                for k in keys.iter().filter(|k| k.alg == *hp_alg) {
+                    let mut nonce = k.iv;
+                    let pn_be = pn.to_be_bytes();
+                    for i in 0..8 {
+                        nonce[4 + i] ^= pn_be[i];
+                    }
+                    let Some(plain) = k.alg.open(&k.key, &nonce, &hdr, ct) else {
+                        continue;
+                    };
+                    if gen > g {
+                        if let Some(app) = conn.app_state.as_mut() {
+                            let ds = &mut app.dirs[dir];
+                            ds.prev_secret = Some(if gen == g + 1 {
+                                s0.clone()
+                            } else {
+                                s1.clone()
+                            });
+                            ds.secret = secret;
+                            ds.generation = gen;
+                        }
+                    }
+                    if conn.largest_pn[2][dir].map_or(true, |l| pn > l) {
+                        conn.largest_pn[2][dir] = Some(pn);
+                    }
+                    return Some((Decrypted { pn, dir, plain }, phase));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn hp_mask(hp_key: &[u8], alg: AeadAlg, sample: &[u8]) -> [u8; 5] {
@@ -447,9 +678,10 @@ fn try_decrypt(
     level: usize,
     keys: &[PacketKeys],
     conn: &mut ConnState,
+    dirs: &[usize],
 ) -> Option<Decrypted> {
     for k in keys {
-        for dir in 0..2usize {
+        for &dir in dirs {
             let largest = conn.largest_pn[level][dir];
             if let Some((pn, plain)) = open_with_keys(pkt, pn_offset, k, dir, largest) {
                 if largest.map_or(true, |l| pn > l) {
@@ -780,6 +1012,7 @@ fn dissect_payload(
 
             let level = match lp.ptype {
                 Some(0) => Some(0usize), // Initial
+                Some(1) => Some(3usize), // 0-RTT (early data)
                 Some(2) => Some(1usize), // Handshake
                 _ => None,
             };
@@ -793,7 +1026,9 @@ fn dissect_payload(
                     };
                     if !keys.is_empty() {
                         let conn = &mut st.conns[ci];
-                        decrypted = try_decrypt(pkt, lp.pn_offset, level, &keys, conn);
+                        // 0-RTT is only sent by the client (dir 0).
+                        let dirs: &[usize] = if level == 3 { &[0] } else { &[0, 1] };
+                        decrypted = try_decrypt(pkt, lp.pn_offset, level, &keys, conn, dirs);
                     }
                 }
             }
@@ -867,14 +1102,12 @@ fn dissect_payload(
                 info.ci.to_string(),
             );
             let pn_offset = 1 + info.dcid_len;
-            let keys = {
-                let conn = &st.conns[info.ci];
-                candidate_keys(conn, 2, V1)
-            };
+            let opened = try_decrypt_1rtt(&mut st.conns[info.ci], slice, pn_offset);
             let mut decrypted = None;
-            if !keys.is_empty() {
-                let conn = &mut st.conns[info.ci];
-                decrypted = try_decrypt(slice, pn_offset, 2, &keys, conn);
+            let mut key_phase: Option<bool> = None;
+            if let Some((dec, phase)) = opened {
+                key_phase = Some(phase);
+                decrypted = Some(dec);
             }
             let mut pkt_info = format!(
                 "Short Header DCID={}",
@@ -894,6 +1127,14 @@ fn dissect_payload(
                         FieldValue::Bool(true),
                         "true",
                     );
+                    if let Some(ph) = key_phase {
+                        b.field(
+                            "quic.key_phase",
+                            "Key Phase",
+                            FieldValue::Bool(ph),
+                            if ph { "true" } else { "false" },
+                        );
+                    }
                     pkt_info = format!("{} PKN={}", pkt_info, dec.pn);
                     if let Some(info_txt) =
                         emit_decrypted_payload(st, keylog, info.ci, 2, dec.dir, &dec.plain, frame_no, b)
@@ -1846,6 +2087,11 @@ fn process_crypto(
                         conn.alpn = Some(info.alpn[0].clone());
                     }
                     if let Some(e) = entry {
+                        if conn.early_secret.is_none() {
+                            if let Some(es) = e.client_early_traffic_secret {
+                                conn.early_secret = Some(es);
+                            }
+                        }
                         if conn.hs_secrets.is_none() {
                             if let (Some(c), Some(s)) =
                                 (e.client_handshake_secret, e.server_handshake_secret)
@@ -1853,11 +2099,13 @@ fn process_crypto(
                                 conn.hs_secrets = Some(SecretPair { client: c, server: s });
                             }
                         }
-                        if conn.app_secrets.is_none() {
+                        if conn.app_state.is_none() {
                             if let (Some(c), Some(s)) =
                                 (e.client_traffic_secret_0, e.server_traffic_secret_0)
                             {
-                                conn.app_secrets = Some(SecretPair { client: c, server: s });
+                                let pair = SecretPair { client: c, server: s };
+                                conn.app_state = make_app_state(&pair);
+                                conn.app_secrets = Some(pair);
                             }
                         }
                     }

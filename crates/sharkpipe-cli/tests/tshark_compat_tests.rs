@@ -105,17 +105,24 @@ fn write_tiny_capture() -> PathBuf {
         })
         .collect();
     let bytes = write_pcapng(&raw);
+    let path = std::env::temp_dir().join(format!(
+        "sharkpipe-tshark-compat-test-{}.pcapng",
+        unique_suffix()
+    ));
+    std::fs::write(&path, &bytes).expect("write temp pcapng");
+    path
+}
+
+/// Process-unique temp-name suffix (pid + monotonic nanos + per-process
+/// counter) so parallel test threads never collide on the same file.
+fn unique_suffix() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "sharkpipe-tshark-compat-test-{}-{}.pcapng",
-        std::process::id(),
-        nanos
-    ));
-    std::fs::write(&path, &bytes).expect("write temp pcapng");
-    path
+    format!("{}-{}-{}", std::process::id(), nanos, n)
 }
 
 fn stdout_lines(out: &std::process::Output) -> Vec<String> {
@@ -314,14 +321,9 @@ fn tshark_invalid_filter_exits_1() {
 
 #[test]
 fn tshark_nonexistent_file_exits_1() {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
     let missing = std::env::temp_dir().join(format!(
-        "sharkpipe-no-such-capture-{}-{}.pcapng",
-        std::process::id(),
-        nanos
+        "sharkpipe-no-such-capture-{}.pcapng",
+        unique_suffix()
     ));
     let m = missing.to_string_lossy().to_string();
     let out = run(&["tshark", "-r", &m, "-T", "fields", "-e", "frame.number"]);

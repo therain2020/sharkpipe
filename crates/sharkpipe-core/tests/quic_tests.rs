@@ -242,7 +242,10 @@ fn seal_and_protect(mut hdr: Vec<u8>, pn_offset: usize, pn: u64, pn_len: usize, 
     let sample_start = 4 - pn_len;
     let sample = &ct[sample_start..sample_start + 16];
     let mask = hp_mask_for_test(&k.hp, k.alg, sample);
-    hdr[0] ^= mask[0] & 0x0f;
+    // Long header masks the low 4 bits of the first byte; short header masks
+    // the low 5 bits (RFC 9001 §5.4.1).
+    let first_mask = if hdr[0] & 0x80 != 0 { 0x0f } else { 0x1f };
+    hdr[0] ^= mask[0] & first_mask;
     for i in 0..pn_len {
         hdr[pn_offset + i] ^= mask[1 + i];
     }
@@ -288,6 +291,18 @@ fn protect_short(
     dcid: &[u8],
     pn: u64,
     pn_len: usize,
+    plaintext: Vec<u8>,
+    k: &Keys,
+) -> Vec<u8> {
+    protect_short_phase(dcid, pn, pn_len, false, plaintext, k)
+}
+
+/// Short-header packet with an explicit Key Phase bit (RFC 9001 §6.1).
+fn protect_short_phase(
+    dcid: &[u8],
+    pn: u64,
+    pn_len: usize,
+    key_phase: bool,
     mut plaintext: Vec<u8>,
     k: &Keys,
 ) -> Vec<u8> {
@@ -296,7 +311,8 @@ fn protect_short(
         plaintext.push(0x00);
     }
     let mut hdr = Vec::new();
-    hdr.push(0x40 | ((pn_len - 1) as u8));
+    let phase_bit = if key_phase { 0x04 } else { 0x00 };
+    hdr.push(0x40 | phase_bit | ((pn_len - 1) as u8));
     hdr.extend_from_slice(dcid);
     let pn_offset = hdr.len();
     for i in 0..pn_len {
@@ -868,4 +884,307 @@ fn multiple_connections_numbered_in_first_seen_order() {
         serde_json::to_string(&cap.frames).unwrap(),
         serde_json::to_string(&cap2.frames).unwrap()
     );
+}
+
+// ---------------------------------------------------------------------------
+// 0-RTT (early data) and 1-RTT key update (RFC 9001 §5.2 / §6)
+// ---------------------------------------------------------------------------
+
+fn stream_frame(sid: u64, data: &[u8]) -> Vec<u8> {
+    let mut v = vec![0x0a]; // STREAM | LEN (no offset, no FIN)
+    v.extend_from_slice(&enc_varint(sid));
+    v.extend_from_slice(&enc_varint(data.len() as u64));
+    v.extend_from_slice(data);
+    v
+}
+
+/// Derive the next 1-RTT generation: secret_{N+1} = HKDF-Expand-Label(secret_N,
+/// "quic ku", "", 32). The header protection key stays the original one
+/// (RFC 9001 §6.1).
+fn updated_1rtt_keys(prev_secret: &[u8], original_hp: &[u8]) -> (Vec<u8>, Keys) {
+    let next = hkdf_expand_label(HashAlg::Sha256, prev_secret, "quic ku", &[], 32);
+    let mut k = keys_from_secret(&next, AeadAlg::Aes128Gcm, V1_LABELS);
+    k.hp = original_hp.to_vec();
+    (next, k)
+}
+
+#[test]
+fn quic_0rtt_long_packet_decrypts_with_early_secret() {
+    let random: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(5).wrapping_add(0x40));
+    let random_hex = hex(&random);
+    let c_early = [0x5au8; 32];
+    let c_app = [0x33u8; 32];
+    let s_app = [0x44u8; 32];
+    let keylog_text = format!(
+        "CLIENT_EARLY_TRAFFIC_SECRET {} {}\nCLIENT_TRAFFIC_SECRET_0 {} {}\nSERVER_TRAFFIC_SECRET_0 {} {}\n",
+        random_hex,
+        hex(&c_early),
+        random_hex,
+        hex(&c_app),
+        random_hex,
+        hex(&s_app),
+    );
+
+    let cid_c = hex_bytes("0102030405060708");
+    let cid_s = hex_bytes("a1a2a3a4a5a6a7a8");
+
+    // Frame 1: client Initial carrying the ClientHello (ALPN "test" => no H3).
+    let ch_body = client_hello_body(&random, "early.example", &["test"], &[0x1301], &[0x0304], &[]);
+    let init_plain = crypto_frame(0, &hs_msg(1, &ch_body));
+    let init = protect_long(
+        0,
+        0x00000001,
+        &cid_c,
+        &cid_s,
+        0,
+        2,
+        init_plain,
+        &initial_keys(&cid_c, true),
+    );
+
+    // Frame 2: client 0-RTT (long header packet type 1) with a STREAM frame.
+    let early_keys = keys_from_secret(&c_early, AeadAlg::Aes128Gcm, V1_LABELS);
+    let early_plain = stream_frame(0, b"early data");
+    let early_pkt = protect_long(1, 0x00000001, &cid_c, &cid_s, 0, 2, early_plain, &early_keys);
+
+    let cap = Capture::from_raw_with_options(
+        "quic-0rtt".into(),
+        vec![quic_frame(1, &init, true), quic_frame(2, &early_pkt, true)],
+        &CaptureOptions {
+            keylog: Some(keylog_text.clone()),
+            ..Default::default()
+        },
+    );
+    assert_invariants(&cap);
+
+    let p1 = cap.frame(1).unwrap();
+    assert_eq!(f_u64(p1, "quic.connection.number"), Some(0));
+    assert_eq!(f_bool(p1, "quic.decrypted"), Some(true));
+
+    let p2 = cap.frame(2).unwrap();
+    assert_eq!(f_u64(p2, "quic.header.form"), Some(1));
+    assert_eq!(f_u64(p2, "quic.long.packet_type"), Some(1));
+    assert_eq!(f_str(p2, "quic.dcid"), Some("0102030405060708"));
+    assert_eq!(f_str(p2, "quic.scid"), Some("a1a2a3a4a5a6a7a8"));
+    assert_eq!(f_u64(p2, "quic.connection.number"), Some(0));
+    assert_eq!(f_bool(p2, "quic.decrypted"), Some(true));
+    assert_eq!(f_u64(p2, "quic.packet_number"), Some(0));
+    assert_eq!(all_u64(p2, "quic.frame.type"), vec![0x0a]);
+    // 0-RTT packets carry no Key Phase field.
+    assert!(f_bool(p2, "quic.key_phase").is_none());
+
+    // Without CLIENT_EARLY_TRAFFIC_SECRET the same packet stays undecrypted.
+    let keylog_no_early = format!(
+        "CLIENT_TRAFFIC_SECRET_0 {} {}\nSERVER_TRAFFIC_SECRET_0 {} {}\n",
+        random_hex,
+        hex(&c_app),
+        random_hex,
+        hex(&s_app),
+    );
+    let cap2 = Capture::from_raw_with_options(
+        "quic-0rtt-nokey".into(),
+        vec![quic_frame(1, &init, true), quic_frame(2, &early_pkt, true)],
+        &CaptureOptions {
+            keylog: Some(keylog_no_early),
+            ..Default::default()
+        },
+    );
+    assert_invariants(&cap2);
+    let p2b = cap2.frame(2).unwrap();
+    assert_eq!(f_u64(p2b, "quic.long.packet_type"), Some(1));
+    assert_eq!(f_bool(p2b, "quic.decrypted"), Some(false));
+}
+
+#[test]
+fn quic_key_update_rotates_twice_per_direction_and_tolerates_reordering() {
+    let random: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(0x10));
+    let random_hex = hex(&random);
+    let c_app = [0x33u8; 32];
+    let s_app = [0x44u8; 32];
+    let keylog_text = format!(
+        "CLIENT_TRAFFIC_SECRET_0 {} {}\nSERVER_TRAFFIC_SECRET_0 {} {}\n",
+        random_hex,
+        hex(&c_app),
+        random_hex,
+        hex(&s_app),
+    );
+
+    let cid_c = hex_bytes("0102030405060708");
+    let cid_s = hex_bytes("a1a2a3a4a5a6a7a8");
+    let cid_srv = hex_bytes("b1b2b3b4b5b6b7b8");
+
+    // Frame 1: client Initial carrying the ClientHello.
+    let ch_body = client_hello_body(&random, "ku.example", &["test"], &[0x1301], &[0x0304], &[]);
+    let init_plain = crypto_frame(0, &hs_msg(1, &ch_body));
+    let init = protect_long(
+        0,
+        0x00000001,
+        &cid_c,
+        &cid_s,
+        0,
+        2,
+        init_plain,
+        &initial_keys(&cid_c, true),
+    );
+
+    // Frame 2: server Handshake (undecryptable, no handshake secrets) that
+    // registers the server's CID so later short-header packets resolve to the
+    // same connection.
+    let dummy_keys = keys_from_secret(&[0x77u8; 32], AeadAlg::Aes128Gcm, V1_LABELS);
+    let hs_pkt = protect_long(2, 0x00000001, &cid_s, &cid_srv, 0, 2, vec![0x01], &dummy_keys);
+
+    // Server direction generations 0, 1, 2 (key phase 0, 1, 0).
+    let s0 = keys_from_secret(&s_app, AeadAlg::Aes128Gcm, V1_LABELS);
+    let s0_hp = s0.hp.clone();
+    let (s1_secret, s1) = updated_1rtt_keys(&s_app, &s0_hp);
+    let (_s2_secret, s2) = updated_1rtt_keys(&s1_secret, &s0_hp);
+    let srv0 = protect_short_phase(&cid_s, 1, 2, false, stream_frame(0, b"gen0"), &s0);
+    let srv1 = protect_short_phase(&cid_s, 2, 2, true, stream_frame(0, b"gen1"), &s1);
+    let srv2 = protect_short_phase(&cid_s, 4, 2, false, stream_frame(0, b"gen2"), &s2);
+    // Reordered packet from generation 1 arriving after generation 2.
+    let srv1_reordered = protect_short_phase(&cid_s, 3, 2, true, stream_frame(0, b"old1"), &s1);
+
+    // Client direction generations 0, 1, 2 (key phase 0, 1, 0).
+    let c0 = keys_from_secret(&c_app, AeadAlg::Aes128Gcm, V1_LABELS);
+    let c0_hp = c0.hp.clone();
+    let (c1_secret, c1) = updated_1rtt_keys(&c_app, &c0_hp);
+    let (_c2_secret, c2) = updated_1rtt_keys(&c1_secret, &c0_hp);
+    let cli0 = protect_short_phase(&cid_srv, 0, 2, false, stream_frame(0, b"c0"), &c0);
+    let cli1 = protect_short_phase(&cid_srv, 1, 2, true, stream_frame(0, b"c1"), &c1);
+    let cli2 = protect_short_phase(&cid_srv, 2, 2, false, stream_frame(0, b"c2"), &c2);
+
+    let cap = Capture::from_raw_with_options(
+        "quic-ku".into(),
+        vec![
+            quic_frame(1, &init, true),
+            quic_frame(2, &hs_pkt, false),
+            quic_frame(3, &srv0, false),
+            quic_frame(4, &srv1, false),
+            quic_frame(5, &srv2, false),
+            quic_frame(6, &srv1_reordered, false),
+            quic_frame(7, &cli0, true),
+            quic_frame(8, &cli1, true),
+            quic_frame(9, &cli2, true),
+        ],
+        &CaptureOptions {
+            keylog: Some(keylog_text),
+            ..Default::default()
+        },
+    );
+    assert_invariants(&cap);
+
+    let p1 = cap.frame(1).unwrap();
+    assert_eq!(f_u64(p1, "quic.connection.number"), Some(0));
+    assert_eq!(f_bool(p1, "quic.decrypted"), Some(true));
+
+    // Each 1-RTT packet: decrypted, STREAM frame, expected packet number and
+    // Key Phase bit.
+    let expected: &[(u32, u64, bool)] = &[
+        (3, 1, false),
+        (4, 2, true),
+        (5, 4, false),
+        (6, 3, true),
+        (7, 0, false),
+        (8, 1, true),
+        (9, 2, false),
+    ];
+    for &(frame_no, pn, phase) in expected {
+        let p = cap.frame(frame_no).unwrap();
+        assert_eq!(
+            f_u64(p, "quic.connection.number"),
+            Some(0),
+            "frame {} connection",
+            frame_no
+        );
+        assert_eq!(
+            f_bool(p, "quic.decrypted"),
+            Some(true),
+            "frame {} decrypted",
+            frame_no
+        );
+        assert_eq!(
+            f_u64(p, "quic.packet_number"),
+            Some(pn),
+            "frame {} pn",
+            frame_no
+        );
+        assert_eq!(
+            f_bool(p, "quic.key_phase"),
+            Some(phase),
+            "frame {} key_phase",
+            frame_no
+        );
+        assert_eq!(
+            all_u64(p, "quic.frame.type"),
+            vec![0x0a],
+            "frame {} frame type",
+            frame_no
+        );
+    }
+    // Handshake packet carried no usable keys.
+    let p2 = cap.frame(2).unwrap();
+    assert_eq!(f_bool(p2, "quic.decrypted"), Some(false));
+    assert!(f_bool(p2, "quic.key_phase").is_none());
+}
+
+#[test]
+fn quic_key_update_does_not_advance_on_failed_decrypt() {
+    // A packet with the wrong key material / phase must fail cleanly and not
+    // corrupt the per-direction generation state.
+    let random: [u8; 32] = [0x6bu8; 32];
+    let random_hex = hex(&random);
+    let s_app = [0x44u8; 32];
+    let keylog_text = format!(
+        "CLIENT_TRAFFIC_SECRET_0 {} {}\nSERVER_TRAFFIC_SECRET_0 {} {}\n",
+        random_hex,
+        hex(&[0x33u8; 32]),
+        random_hex,
+        hex(&s_app),
+    );
+    let cid_c = hex_bytes("0102030405060708");
+    let cid_s = hex_bytes("a1a2a3a4a5a6a7a8");
+    let cid_srv = hex_bytes("b1b2b3b4b5b6b7b8");
+    let ch_body = client_hello_body(&random, "ku2.example", &["test"], &[0x1301], &[0x0304], &[]);
+    let init_plain = crypto_frame(0, &hs_msg(1, &ch_body));
+    let init = protect_long(
+        0,
+        0x00000001,
+        &cid_c,
+        &cid_s,
+        0,
+        2,
+        init_plain,
+        &initial_keys(&cid_c, true),
+    );
+    let dummy_keys = keys_from_secret(&[0x77u8; 32], AeadAlg::Aes128Gcm, V1_LABELS);
+    let hs_pkt = protect_long(2, 0x00000001, &cid_s, &cid_srv, 0, 2, vec![0x01], &dummy_keys);
+
+    // Bogus key with phase bit set: decryption fails.
+    let bogus = keys_from_secret(&[0xaa; 32], AeadAlg::Aes128Gcm, V1_LABELS);
+    let bogus_pkt = protect_short_phase(&cid_s, 1, 2, true, stream_frame(0, b"bad"), &bogus);
+    // Real gen-0 packet afterwards still decrypts with current keys.
+    let s0 = keys_from_secret(&s_app, AeadAlg::Aes128Gcm, V1_LABELS);
+    let good = protect_short_phase(&cid_s, 2, 2, false, stream_frame(0, b"ok"), &s0);
+
+    let cap = Capture::from_raw_with_options(
+        "quic-ku-fail".into(),
+        vec![
+            quic_frame(1, &init, true),
+            quic_frame(2, &hs_pkt, false),
+            quic_frame(3, &bogus_pkt, false),
+            quic_frame(4, &good, false),
+        ],
+        &CaptureOptions {
+            keylog: Some(keylog_text),
+            ..Default::default()
+        },
+    );
+    assert_invariants(&cap);
+    let p3 = cap.frame(3).unwrap();
+    assert_eq!(f_bool(p3, "quic.decrypted"), Some(false));
+    assert!(f_bool(p3, "quic.key_phase").is_none());
+    let p4 = cap.frame(4).unwrap();
+    assert_eq!(f_bool(p4, "quic.decrypted"), Some(true));
+    assert_eq!(f_bool(p4, "quic.key_phase"), Some(false));
+    assert_eq!(f_u64(p4, "quic.packet_number"), Some(2));
 }

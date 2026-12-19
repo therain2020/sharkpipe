@@ -51,6 +51,9 @@ pub(crate) struct Snapshot {
     open_ctx: Option<OpenCtx>,
     last_filter_expr: Option<String>,
     partial_capture: bool,
+    /// Session token budget (`budget(n)`); snapshotted so tx undo/rollback
+    /// restore it.
+    token_budget: Option<usize>,
 }
 
 pub struct Session {
@@ -79,6 +82,10 @@ pub struct Session {
     /// Session-level default RSA key (PEM contents or a path to a PEM file),
     /// set by the CLI `--key` flag. `open(..., key=...)` overrides it.
     default_key: Option<String>,
+    /// Session-level token budget set by the DSL `budget(n)` statement
+    /// (chars/4 heuristic). Applied to the text of subsequent statement
+    /// outputs; `budget()` clears it. `None` = unlimited.
+    token_budget: Option<usize>,
 }
 
 impl Default for Session {
@@ -200,6 +207,23 @@ fn parse_follow_mode(s: &str) -> Result<FollowMode, String> {
             other
         )),
     }
+}
+
+/// Apply a session token budget to one statement output: truncates `text`
+/// (marker included) and, when truncation happened and `data` is a JSON
+/// object, inserts `"truncated": true`. `data` is never truncated.
+fn apply_statement_budget(out: &mut Output, budget: Option<usize>) -> Result<(), String> {
+    let Some(n) = budget else {
+        return Ok(());
+    };
+    let (text, truncated) = crate::budget::apply_budget(&out.text, Some(n))?;
+    out.text = text;
+    if truncated {
+        if let JsonValue::Object(map) = &mut out.data {
+            map.insert("truncated".to_string(), json!(true));
+        }
+    }
+    Ok(())
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -518,6 +542,7 @@ impl Session {
             partial_capture: false,
             pending_prefilter: None,
             default_key: None,
+            token_budget: None,
         }
     }
 
@@ -526,6 +551,11 @@ impl Session {
     /// argument still wins. Persists across `tx reset`.
     pub fn set_default_key(&mut self, key: Option<String>) {
         self.default_key = key;
+    }
+
+    /// Current session-level token budget (`budget(n)`), `None` when unlimited.
+    pub fn token_budget(&self) -> Option<usize> {
+        self.token_budget
     }
 
     /// Evaluate a script and return every top-level statement's output in
@@ -570,8 +600,25 @@ impl Session {
                 self.pending_prefilter = prefilter.take();
             }
             let allow_partial_filter = prefilter_filter_idx == Some(idx);
+            // The session budget applies to the text of statements that run
+            // after it was set: capture it before `exec` so `budget(n)`'s own
+            // confirmation output is governed by the previous budget.
+            // `budget` statements are never truncated themselves so that e.g.
+            // `budget()` can always clear a too-small budget.
+            let budget_for_stmt = if stmt.command == "budget" {
+                None
+            } else {
+                self.token_budget
+            };
             match self.exec(stmt, strict, allow_partial_filter) {
-                Ok(out) => {
+                Ok(mut out) => {
+                    if let Err(message) = apply_statement_budget(&mut out, budget_for_stmt) {
+                        return Err(LangError::Eval {
+                            statement: idx + 1,
+                            command: stmt.command.clone(),
+                            message,
+                        });
+                    }
                     self.last_output = Some(out.clone());
                     outputs.push(out);
                 }
@@ -609,6 +656,7 @@ impl Session {
             open_ctx: self.open_ctx.clone(),
             last_filter_expr: self.last_filter_expr.clone(),
             partial_capture: self.partial_capture,
+            token_budget: self.token_budget,
         }
     }
 
@@ -620,6 +668,7 @@ impl Session {
         self.open_ctx = snap.open_ctx;
         self.last_filter_expr = snap.last_filter_expr;
         self.partial_capture = snap.partial_capture;
+        self.token_budget = snap.token_budget;
     }
 
     fn push_undo(&mut self) {
@@ -796,6 +845,7 @@ impl Session {
             "annotate" => self.cmd_annotate(args),
             "export" => self.cmd_export(args),
             "diff" => self.cmd_diff(args),
+            "budget" => self.cmd_budget(args),
             other => Err(format!(
                 "unknown command '{}'; run inspect(\"dsl\") for the command list",
                 other
@@ -1833,6 +1883,46 @@ impl Session {
         })
     }
 
+    /// `budget(n)` sets the session token budget (applied to the TEXT of every
+    /// subsequent statement output); `budget()` with no argument clears it.
+    /// Structured `data` is never truncated; when a text truncation occurs on
+    /// an output whose data is a JSON object, `data.truncated = true` is added.
+    fn cmd_budget(&mut self, args: CmdArgs) -> Result<Output, String> {
+        let v = args
+            .named
+            .get("tokens")
+            .or_else(|| args.named.get("max_tokens"))
+            .or_else(|| args.pos.first());
+        match v {
+            None => {
+                self.push_undo();
+                self.token_budget = None;
+                Ok(Output {
+                    command: "budget".to_string(),
+                    text: "token budget cleared".to_string(),
+                    data: json!({ "max_tokens": JsonValue::Null }),
+                })
+            }
+            Some(v) => {
+                let n = value_to_i64(v)?;
+                if n < 1 {
+                    return Err(format!(
+                        "budget must be >= 1 (got {}); use budget() with no argument to clear",
+                        n
+                    ));
+                }
+                let n = usize::try_from(n).map_err(|_| format!("budget too large: {}", n))?;
+                self.push_undo();
+                self.token_budget = Some(n);
+                Ok(Output {
+                    command: "budget".to_string(),
+                    text: format!("token budget set to {} tokens", n),
+                    data: json!({ "max_tokens": n }),
+                })
+            }
+        }
+    }
+
     /// Export using the current selection (used by the MCP export tool).
     /// `path == None` defaults to `sharkpipe-export.<ext>` in the current directory.
     pub fn export_current(
@@ -1945,6 +2035,7 @@ impl Session {
                 self.last_filter_expr = None;
                 self.partial_capture = false;
                 self.pending_prefilter = None;
+                self.token_budget = None;
                 Ok("session reset".to_string())
             }
             other => Err(LangError::Tx(format!(

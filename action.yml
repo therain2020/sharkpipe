@@ -1,0 +1,116 @@
+name: sharkpipe
+description: Analyze a packet capture in CI, emit a SARIF 2.1.0 report, and fail the job when findings match a severity or category gate.
+
+inputs:
+  path:
+    description: Path to the capture file (pcap or pcapng). Use a repo-relative path so SARIF locations map to code scanning.
+    required: true
+  fail-on-severity:
+    description: Exit 2 if any finding has this severity or higher (info, low, medium, high). Empty disables the gate.
+    required: false
+    default: ""
+  fail-on:
+    description: Comma-separated finding categories that fail the run (e.g. "tcp_zero_window,http_basic_auth"). Empty disables the gate.
+    required: false
+    default: ""
+  sarif-file:
+    description: Path where the SARIF 2.1.0 report is written.
+    required: false
+    default: sharkpipe.sarif
+  version:
+    description: Release tag to download (e.g. v0.6.0 or 0.6.0). Defaults to the action ref (github.action_ref).
+    required: false
+    default: ""
+
+outputs:
+  sarif-file:
+    description: Path of the SARIF 2.1.0 report written by the gate.
+    value: ${{ steps.gate.outputs.sarif-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve sharkpipe version
+      id: version
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+      run: |
+        set -euo pipefail
+        version="${INPUT_VERSION:-$ACTION_REF}"
+        if [ -z "$version" ]; then
+          echo "::error::sharkpipe: cannot determine release version; set the 'version' input (e.g. v0.6.0)"
+          exit 1
+        fi
+        version="${version#v}"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        echo "tag=v$version" >> "$GITHUB_OUTPUT"
+        echo "Using sharkpipe v$version"
+
+    - name: Download sharkpipe release binary
+      id: install
+      shell: bash
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+        TAG: ${{ steps.version.outputs.tag }}
+      run: |
+        set -euo pipefail
+        asset="sharkpipe-v${VERSION}-linux-x86_64.tar.gz"
+        base="https://github.com/therain2020/sharkpipe/releases/download/${TAG}"
+        dir="${RUNNER_TEMP}/sharkpipe-${VERSION}"
+        mkdir -p "$dir"
+        curl -fsSL -o "${dir}/${asset}" "${base}/${asset}"
+        curl -fsSL -o "${dir}/SHA256SUMS.txt" "${base}/SHA256SUMS.txt"
+        expected="$(awk -v a="$asset" '$2 == a { print $1; exit }' "${dir}/SHA256SUMS.txt")"
+        if [ -z "$expected" ]; then
+          echo "::error::sharkpipe: ${asset} is not listed in SHA256SUMS.txt"
+          exit 1
+        fi
+        actual="$(sha256sum "${dir}/${asset}" | awk '{print $1}')"
+        if [ "$expected" != "$actual" ]; then
+          echo "::error::sharkpipe: checksum mismatch for ${asset}: expected ${expected}, got ${actual}"
+          exit 1
+        fi
+        tar -xzf "${dir}/${asset}" -C "$dir"
+        bin="$(find "$dir" -type f -name sharkpipe | head -n 1)"
+        if [ -z "$bin" ]; then
+          echo "::error::sharkpipe: 'sharkpipe' binary not found in ${asset}"
+          exit 1
+        fi
+        mkdir -p "${RUNNER_TEMP}/sharkpipe-bin"
+        install -m 0755 "$bin" "${RUNNER_TEMP}/sharkpipe-bin/sharkpipe"
+        "${RUNNER_TEMP}/sharkpipe-bin/sharkpipe" --version
+        echo "bin=${RUNNER_TEMP}/sharkpipe-bin/sharkpipe" >> "$GITHUB_OUTPUT"
+
+    - name: Run sharkpipe CI gate
+      id: gate
+      shell: bash
+      env:
+        SHARKPIPE_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_FAIL_ON_SEVERITY: ${{ inputs.fail-on-severity }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        set -euo pipefail
+        args=(--format sarif)
+        if [ -n "${INPUT_FAIL_ON_SEVERITY}" ]; then
+          args+=(--fail-on-severity "${INPUT_FAIL_ON_SEVERITY}")
+        fi
+        if [ -n "${INPUT_FAIL_ON}" ]; then
+          args+=(--fail-on "${INPUT_FAIL_ON}")
+        fi
+        mkdir -p "$(dirname "${INPUT_SARIF_FILE}")"
+        echo "sarif-file=${INPUT_SARIF_FILE}" >> "$GITHUB_OUTPUT"
+        set +e
+        "${SHARKPIPE_BIN}" summary "${INPUT_PATH}" "${args[@]}" | tee "${INPUT_SARIF_FILE}"
+        rc=${PIPESTATUS[0]}
+        set -e
+        case "$rc" in
+          0) echo "sharkpipe: gate passed";;
+          2) echo "::error::sharkpipe: findings matched the fail-on gate (see ${INPUT_SARIF_FILE})";;
+          1) echo "::error::sharkpipe: configuration or capture error (see stderr above)";;
+          *) echo "::error::sharkpipe: unexpected exit code ${rc}";;
+        esac
+        exit "$rc"

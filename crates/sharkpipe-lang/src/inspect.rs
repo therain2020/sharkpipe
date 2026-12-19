@@ -151,6 +151,7 @@ Commands:
   annotate(frame, note)                            attach a session note to a frame
   export(format, path, stream?, fields=[..], mode?, limit?)  format: pcapng|stream|json|csv|findings
   diff(path)                                       compare summary/findings with another capture
+  budget(n)                                        set session token budget (chars/4 heuristic) for subsequent statement text; budget() clears it
 Args may be positional or named; named list syntax: fields=[frame, ip.src, info].
 
 Examples:
@@ -454,6 +455,11 @@ Common `data` shapes:
   annotate: {frame, note}
   export: {path, bytes_written}
   diff: {frames_delta, protocols_added, protocols_removed, findings_delta}
+  budget: {max_tokens} (null after budget() clears it)
+Token budget: when a DSL budget(n) truncates a statement's text, the text carries
+"\n[truncated: X of Y chars; raise --max-tokens or narrow with filter/select]" and (if data is a JSON object) data gains "truncated": true.
+data itself is never truncated; for multi-statement scripts each truncated statement's own data gets the flag
+(under data.outputs[i].data.truncated).
 Errors carry {statement (1-based), command, message}."#;
     text.to_string()
 }
@@ -470,8 +476,11 @@ fn limits_text() -> String {
         "show: text capped at 120 lines; field values truncated to 200 chars; raw dump default 256 bytes, max 1024",
         "summary/open text: compact (~2 lines); summary adds one line per finding (up to 8, titles <= 60 chars, frames <= 8 listed)",
         "define: one schema per call; schemas accumulate until tx reset (not cleared by open)",
-        "undo history: capped at 32 snapshots (open/filter/limit/annotate/define are undoable via session tx, not a DSL command)",
+        "undo history: capped at 32 snapshots (open/filter/limit/annotate/define/budget are undoable via session tx, not a DSL command)",
         "prefilter: open(...)+filter(l2-l4 fields) skips the stream post-pass; the next command that needs app layers lazily re-dissects from raw frames",
+        "token budget (--max-tokens N): token estimate = ceil(chars/4) (chars, not bytes); text output is truncated deterministically by keeping the largest char prefix plus the marker \"\\n[truncated: X of Y chars; raise --max-tokens or narrow with filter/select]\" (X kept chars, Y original chars) such that the final estimate <= N; cuts are on char boundaries (CJK/emoji safe); if even the marker cannot fit N the CLI exits 1 with an error",
+        "token budget scope: --max-tokens applies to text output of summary/list/eval/inspect (the trailing newline printed by the CLI is outside the budget); structured data (--json / data) is never truncated",
+        "DSL budget(n): sets a session token budget applied to the text of all subsequent statement outputs (budget(n)'s own confirmation uses the previous budget); budget() with no argument clears it; budget(0) or negative is an argument error; when a statement's text is truncated and its data is a JSON object, data.truncated=true is added (data itself is not truncated)",
     ]
     .join("\n")
 }

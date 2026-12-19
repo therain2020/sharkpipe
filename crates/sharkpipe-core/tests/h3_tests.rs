@@ -428,7 +428,10 @@ fn seal_and_protect(
     let sample_start = 4 - pn_len;
     let sample = &ct[sample_start..sample_start + 16];
     let mask = hp_mask_for_test(&k.hp, k.alg, sample);
-    hdr[0] ^= mask[0] & 0x0f;
+    // RFC 9001 §5.4.1: long headers mask the low 4 bits of the first byte,
+    // short headers mask the low 5 bits.
+    let first_mask = if hdr[0] & 0x80 != 0 { 0x0f } else { 0x1f };
+    hdr[0] ^= mask[0] & first_mask;
     for i in 0..pn_len {
         hdr[pn_offset + i] ^= mask[1 + i];
     }

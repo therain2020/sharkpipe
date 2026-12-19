@@ -1,5 +1,6 @@
 /target
 /.target-*
+/.tmp/
 **/*.rs.bk
 *.pcap
 *.pcapng

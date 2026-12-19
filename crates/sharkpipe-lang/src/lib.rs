@@ -7,6 +7,7 @@
 //! open("cap.pcapng") | filter("tcp.dstport == 80") | select(frame, ip.src, info, limit=20)
 //! ```
 
+pub mod budget;
 pub mod gbnf;
 mod inspect;
 mod parse;

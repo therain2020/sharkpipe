@@ -19,7 +19,7 @@ pub mod sha1;
 pub mod sha2;
 
 pub use cbc::MacAlg;
-pub use hkdf::{hkdf_expand, hkdf_expand_label, hkdf_extract, tls13_key_iv};
+pub use hkdf::{hkdf_expand, hkdf_expand_label, hkdf_extract, quic_ku_secret, tls13_key_iv};
 pub use hmac::{hmac, hmac_sha1};
 pub use keylog::{KeyLog, KeyLogEntry};
 pub use prf::{derive_tls12_cbc_keys, derive_tls12_key_iv, tls12_key_block, tls12_prf};
@@ -33,7 +33,7 @@ pub enum HashAlg {
 }
 
 impl HashAlg {
-    pub(crate) fn output_len(self) -> usize {
+    pub fn output_len(self) -> usize {
         match self {
             HashAlg::Sha256 => 32,
             HashAlg::Sha384 => 48,

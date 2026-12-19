@@ -319,6 +319,7 @@ pub const QUIC_FIELDS: &[FieldDef] = &[
     f("quic.connection.number", "u64", "QUIC connection index"),
     f("quic.frame.type", "u64", "QUIC frame type"),
     f("quic.decrypted", "bool", "Packet was decrypted"),
+    f("quic.key_phase", "bool", "1-RTT key phase bit"),
 ];
 
 pub const HTTP3_FIELDS: &[FieldDef] = &[
@@ -471,6 +472,7 @@ pub const COAP_FIELDS: &[FieldDef] = &[
 
 pub const GRPC_FIELDS: &[FieldDef] = &[
     f("grpc.compressed_flag", "u64", "Compressed flag"),
+    f("grpc.encoding", "str", "gRPC message-encoding (gzip / identity)"),
     f("grpc.message_length", "u64", "Message length"),
     f("grpc.message", "str", "Decoded protobuf summary"),
     f("grpc.proto_field_number", "u64", "Protobuf field number"),

@@ -9,6 +9,7 @@ pub mod export;
 pub mod filter;
 pub mod findings;
 pub mod flow;
+pub mod inflate;
 pub mod invariants;
 pub mod names;
 pub mod pcap;

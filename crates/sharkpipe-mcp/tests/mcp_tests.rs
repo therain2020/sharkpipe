@@ -507,6 +507,99 @@ fn export_tool_supports_fields_mode_limit() {
 }
 
 #[test]
+fn eval_budget_truncates_text_and_flags_structured_data() {
+    let path = write_capture("budget");
+    let mut session = Session::new();
+    let resp = call_tool(
+        &mut session,
+        1,
+        "eval",
+        json!({"script": format!("open(\"{}\")", path)}),
+    );
+    assert_eq!(resp["result"]["isError"], false);
+
+    // Measure the unbudgeted summary text to pick a budget that truncates it.
+    let baseline = call_tool(&mut session, 2, "eval", json!({"script": "summary()"}));
+    let baseline_text = text_of(&baseline["result"]).to_string();
+    let l = baseline_text.chars().count();
+    assert!(l > 80, "summary text too short for budget test: {:?}", baseline_text);
+    let n = ((l - 1) / 4).max(20);
+
+    // Set the budget via the DSL `budget(n)` statement.
+    let resp = call_tool(
+        &mut session,
+        3,
+        "eval",
+        json!({"script": format!("budget({})", n)}),
+    );
+    let r = &resp["result"];
+    assert_eq!(r["isError"], false, "budget() failed: {}", text_of(r));
+    assert_eq!(r["structuredContent"]["command"], "budget");
+    assert_eq!(r["structuredContent"]["data"]["max_tokens"], n);
+
+    // Single-statement summary: truncated text, data.truncated=true, data intact.
+    let resp = call_tool(&mut session, 4, "eval", json!({"script": "summary()"}));
+    let r = &resp["result"];
+    assert_eq!(r["isError"], false, "summary failed: {}", text_of(r));
+    let text = text_of(r);
+    assert!(text.contains("[truncated: "), "text: {}", text);
+    assert!(
+        text.chars().count() <= n * 4,
+        "truncated text chars {} > {}",
+        text.chars().count(),
+        n * 4
+    );
+    let sc = &r["structuredContent"];
+    assert_eq!(sc["command"], "summary");
+    assert_eq!(sc["text"], text);
+    assert_eq!(sc["data"]["truncated"], true);
+    assert_eq!(sc["data"]["frames"], 1, "data itself is not truncated");
+
+    // Multi-statement eval with an in-script budget: the truncated statement's
+    // own data carries the flag under data.outputs[i].data.truncated.
+    let resp = call_tool(
+        &mut session,
+        5,
+        "eval",
+        json!({"script": "budget(20) | summary()"}),
+    );
+    let r = &resp["result"];
+    assert_eq!(r["isError"], false, "multi eval failed: {}", text_of(r));
+    let text = text_of(r);
+    assert!(text.contains("[truncated: "), "text: {}", text);
+    let sc = &r["structuredContent"];
+    assert_eq!(sc["command"], "multi");
+    assert_eq!(sc["text"], text);
+    let outputs = sc["data"]["outputs"].as_array().expect("outputs array");
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0]["command"], "budget");
+    assert_eq!(outputs[1]["command"], "summary");
+    assert_eq!(outputs[1]["data"]["truncated"], true);
+
+    // The session budget also truncates the MCP inspect tool text.
+    let resp = call_tool(&mut session, 6, "inspect", json!({"topic": "dsl"}));
+    let r = &resp["result"];
+    assert_eq!(r["isError"], false, "inspect failed: {}", text_of(r));
+    let text = text_of(r);
+    assert!(text.contains("[truncated: "), "text: {}", text);
+    assert!(
+        text.chars().count() <= 20 * 4,
+        "inspect text chars {} > 80",
+        text.chars().count()
+    );
+
+    // Clearing the budget restores full output.
+    let _ = call_tool(&mut session, 7, "eval", json!({"script": "budget()"}));
+    let resp = call_tool(&mut session, 8, "eval", json!({"script": "summary()"}));
+    let r = &resp["result"];
+    assert_eq!(r["isError"], false);
+    assert!(!text_of(r).contains("[truncated: "), "text: {}", text_of(r));
+    assert!(r["structuredContent"]["data"].get("truncated").is_none());
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn print_config_json_shape() {
     let exe = std::path::Path::new("C:\\opt\\sharkpipe\\sharkpipe.exe");
     let text = print_config_json(exe);

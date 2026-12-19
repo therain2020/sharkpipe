@@ -8,6 +8,8 @@ pub struct KeyLogEntry {
     pub client_random: Vec<u8>,
     /// TLS <= 1.2 master secret (`CLIENT_RANDOM` line).
     pub master_secret: Option<Vec<u8>>,
+    /// TLS 1.3 early secret (0-RTT); also used for QUIC 0-RTT keys.
+    pub client_early_traffic_secret: Option<Vec<u8>>,
     pub client_handshake_secret: Option<Vec<u8>>,
     pub server_handshake_secret: Option<Vec<u8>>,
     pub client_traffic_secret_0: Option<Vec<u8>>,
@@ -61,6 +63,7 @@ impl KeyLog {
             });
             match label {
                 "CLIENT_RANDOM" => entry.master_secret = Some(secret),
+                "CLIENT_EARLY_TRAFFIC_SECRET" => entry.client_early_traffic_secret = Some(secret),
                 "CLIENT_HANDSHAKE_TRAFFIC_SECRET" => entry.client_handshake_secret = Some(secret),
                 "SERVER_HANDSHAKE_TRAFFIC_SECRET" => entry.server_handshake_secret = Some(secret),
                 "CLIENT_TRAFFIC_SECRET_0" => entry.client_traffic_secret_0 = Some(secret),
