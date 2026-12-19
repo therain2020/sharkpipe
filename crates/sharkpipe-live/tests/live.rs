@@ -76,8 +76,10 @@ fn capture_requires_device() {
     let out = temp_out("bad-dev");
     let res = capture_to_file(r"\Device\NPF_DOES_NOT_EXIST", &out, Some(1), Some(1), None);
     match res {
-        Err(LiveError::Device(_)) | Err(LiveError::Unavailable(_)) => {}
-        other => panic!("expected Device/Unavailable error, got {:?}", other),
+        // On unprivileged macOS runners opening /dev/bpf fails with Permission
+        // before the (nonexistent) device name is ever validated.
+        Err(LiveError::Device(_)) | Err(LiveError::Unavailable(_)) | Err(LiveError::Permission(_)) => {}
+        other => panic!("expected Device/Unavailable/Permission error, got {:?}", other),
     }
     let _ = std::fs::remove_file(&out);
 }
