@@ -93,12 +93,25 @@ Triggers:
 - `workflow_dispatch` with a `tag` input — manual retry, e.g.
   `gh workflow run npm-publish.yml -f tag=v0.6.0`.
 
-Job steps (ubuntu-latest): resolve tag → check `NPM_TOKEN` (if the secret is
-empty, print a notice and exit 0 so forks/tags without the secret don't fail)
-→ checkout → setup-node (registry.npmjs.org) → ensure `unzip` → wait for and
-download the release assets with `gh release download` → `stage.mjs` →
+Job steps (ubuntu-latest): resolve tag → detect auth mode → checkout →
+setup-node (Node 24; npm CLI upgraded if < 11.5.1) → ensure `unzip` → wait for
+and download the release assets with `gh release download` → `stage.mjs` →
 `npm publish` platform packages first, `@sharkpipe/cli` last. Publishing is
 idempotent: `<name>@<version>` already present on npm (`npm view`) is skipped.
+
+Auth modes (the job has `id-token: write`):
+
+- **Trusted Publishing (OIDC) — recommended, no stored secret.** Used when the
+  `NPM_TOKEN` secret is not set. `NODE_AUTH_TOKEN` is never exported, so the
+  npm CLI authenticates with the short-lived OIDC token GitHub mints for this
+  workflow and attaches provenance attestations automatically. Each package
+  must have this workflow registered as a trusted publisher (see below).
+- **Legacy token.** If the `NPM_TOKEN` secret is set, the publish step exports
+  it as `NODE_AUTH_TOKEN` and behaves like before. Remove the secret after
+  migrating — while it exists, npm uses the token and skips OIDC.
+
+Note: npm is deprecating direct publishing with bypass-2FA tokens
+(January 2027). Trusted Publishing is the supported long-term path.
 
 ### Staging: `node npm/scripts/stage.mjs <version> <distDir> <outDir>`
 
@@ -159,13 +172,29 @@ Scratch files live under `.tmp/` (gitignored) and are removed on success.
 
 Not automatable from the repo — track these in `docs/PUBLISHING.md`:
 
-1. Create the `@sharkpipe` npm organization (npm account with 2FA).
-2. Create an npm **granular access token** with read/write publish access to
-   the `@sharkpipe` scope (enable "bypass 2FA" if the account enforces 2FA for
-   automation).
-3. Add it as the repository secret `NPM_TOKEN`:
-   `gh secret set NPM_TOKEN --repo therain2020/sharkpipe`.
-4. `@sharkpipe/cli`'s `package.json` carries
+1. Create the `@sharkpipe` npm **organization** (personal account, org name
+   `sharkpipe`; 2FA must be enabled on the account).
+2. **Bootstrap the first publish** with a token (Trusted Publishing can only be
+   configured once a package exists): create an npm **granular access token**
+   with *Read and write (publish and stage)* permission on the `@sharkpipe`
+   scope, **"Bypass two-factor authentication (2FA)" enabled**, and add it as
+   repository secret `NPM_TOKEN` (`gh secret set NPM_TOKEN --repo therain2020/sharkpipe`).
+   Publish the release (`gh workflow run npm-publish.yml -f tag=v…`).
+3. **Migrate to Trusted Publishing.** For each of the 5 packages
+   (`@sharkpipe/cli`, `@sharkpipe/win32-x64`, `@sharkpipe/linux-x64`,
+   `@sharkpipe/darwin-x64`, `@sharkpipe/darwin-arm64`): open the package page →
+   **Settings → Publishing access → Trusted Publisher → Add** → GitHub Actions:
+   owner `therain2020`, repository `sharkpipe`, workflow filename
+   `npm-publish.yml`, environment blank. (Interactive 2FA required each time.
+   An unused trusted-publisher config is removed after 48 h without a
+   successful publish, so configure right before a release.) Optionally then
+   switch the package's publishing access to "Require two-factor authentication
+   and disallow tokens" so only OIDC can publish.
+4. Delete the bootstrap secret and revoke the bootstrap token:
+   `gh secret delete NPM_TOKEN --repo therain2020/sharkpipe` and remove the
+   token on npmjs.com. With the secret gone the workflow automatically takes
+   the OIDC path (no code change needed).
+5. `@sharkpipe/cli`'s `package.json` carries
    `"mcpName": "io.github.therain2020/sharkpipe"` — the ownership proof the
    MCP registry checks against `server.json`.
 

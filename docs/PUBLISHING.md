@@ -51,17 +51,28 @@ no manifest references them). Use the rendered files in the steps below.
 ## 2. npm — `@sharkpipe/cli` **[credentials]**
 
 One-time setup:
-- Create the `@sharkpipe` org on <https://www.npmjs.com> (org name must be `sharkpipe`).
-- Create a **granular access token** with *Read and write* publish rights for
-  scope `@sharkpipe` (and "bypass 2FA" if your account enforces 2FA for
-  automation).
-- Add it as repository secret `NPM_TOKEN`:
+- Create the `@sharkpipe` org on <https://www.npmjs.com> (org name must be `sharkpipe`; account 2FA enabled).
+- **Bootstrap the first publish** (Trusted Publishing requires the package to exist):
+  create a **granular access token** with *Read and write (publish and stage)*
+  on the `@sharkpipe` scope and **"Bypass two-factor authentication (2FA)"**
+  enabled; add it as repository secret `NPM_TOKEN`:
   `gh secret set NPM_TOKEN --repo therain2020/sharkpipe`.
+- **Migrate to Trusted Publishing (OIDC, recommended — no stored secret):**
+  for each package (`@sharkpipe/cli`, `@sharkpipe/win32-x64`,
+  `@sharkpipe/linux-x64`, `@sharkpipe/darwin-x64`, `@sharkpipe/darwin-arm64`)
+  go to package **Settings → Publishing access → Trusted Publisher → Add →
+  GitHub Actions**: owner `therain2020`, repository `sharkpipe`, workflow
+  `npm-publish.yml` (interactive 2FA each time; an unused config is removed
+  after 48 h without a publish — configure right before a release). Then
+  delete the secret (`gh secret delete NPM_TOKEN --repo therain2020/sharkpipe`)
+  and revoke the token on npmjs.com; the workflow automatically switches to
+  OIDC (it has `id-token: write`) and attaches provenance. npm is deprecating
+  bypass-2FA token publishing in January 2027.
 
 Per release:
-- `npm-publish.yml` runs on release published (or manually:
-  `gh workflow run npm-publish.yml -f tag=v0.6.0`). Without `NPM_TOKEN` the
-  workflow skips publishing.
+- `npm-publish.yml` runs on release published / tag push / manual dispatch
+  (`gh workflow run npm-publish.yml -f tag=v0.6.0`), publishing via OIDC when
+  `NPM_TOKEN` is absent and via the legacy token when it is set.
 - The npm package's `package.json` must contain
   `"mcpName": "io.github.therain2020/sharkpipe"` — this is the ownership proof
   the MCP registry checks; it must match `server.json`'s `name` exactly.

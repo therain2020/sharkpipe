@@ -12,9 +12,14 @@ name: Publish npm
 #     assets to appear, then stages and publishes.
 #   - workflow_dispatch    — manual retry for a specific tag.
 #
-# Requires the repository secret NPM_TOKEN (npm token with publish access to
-# the @sharkpipe scope; see docs/npm.md). When the secret is missing the job
-# prints a notice and exits 0, so forks/tags without the secret do not fail.
+# Auth: npm Trusted Publishing (OIDC) is used when no NPM_TOKEN secret is
+# configured — register this workflow as a trusted publisher on each package
+# (npmjs.com → package → Settings → Publishing access → GitHub Actions:
+# owner therain2020, repo sharkpipe, workflow npm-publish.yml). Provenance
+# attestations are attached automatically in OIDC mode.
+# If the legacy repository secret NPM_TOKEN is set (npm granular token with
+# bypass 2FA), it is used instead; remove the secret after migrating.
+# See docs/npm.md.
 #
 # Idempotent: each package is skipped when <name>@<version> already exists.
 
@@ -43,6 +48,9 @@ jobs:
     name: Stage and publish npm packages
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write   # OIDC token for npm Trusted Publishing
     steps:
       - name: Resolve release tag
         id: tag
@@ -67,32 +75,48 @@ jobs:
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           echo "Resolved release tag: $tag (npm version ${tag#v})"
 
-      - name: Check NPM_TOKEN secret
-        id: token
+      - name: Detect npm auth mode
+        id: auth
         shell: bash
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [ -z "${NPM_TOKEN//[[:space:]]/}" ]; then
-            echo "::notice::NPM_TOKEN secret not configured — skipping npm publish (see docs/npm.md)"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ -n "${NPM_TOKEN//[[:space:]]/}" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+            echo "Auth mode: legacy NPM_TOKEN secret (migrate to Trusted Publishing — see docs/npm.md)"
           else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+            echo "Auth mode: npm Trusted Publishing (OIDC), no token"
           fi
 
       - name: Checkout
-        if: steps.token.outputs.skip != 'true'
         uses: actions/checkout@v4
 
       - name: Setup Node.js
-        if: steps.token.outputs.skip != 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
+          node-version: '24'
+
+      - name: Ensure npm CLI >= 11.5.1 (Trusted Publishing)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "npm $(npm --version) / node $(node --version)"
+          # Trusted Publishing needs npm >= 11.5.1; upgrade if the bundled
+          # version is older (sorted with sort -V).
+          min="11.5.1"
+          ver="$(npm --version)"
+          if [ "$(printf '%s\n%s\n' "$min" "$ver" | sort -V | head -n1)" != "$min" ]; then
+            npm install -g npm@latest
+            echo "upgraded npm to $(npm --version)"
+          fi
+          # Registry is always the public npm registry; no token is written to
+          # .npmrc here (OIDC needs none; token mode exports NODE_AUTH_TOKEN
+          # only inside the publish step).
+          npm config set registry https://registry.npmjs.org
 
       - name: Ensure zip extractor (unzip)
-        if: steps.token.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -104,7 +128,6 @@ jobs:
           fi
 
       - name: Download release assets
-        if: steps.token.outputs.skip != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -148,20 +171,24 @@ jobs:
           ls -l dist
 
       - name: Stage npm packages
-        if: steps.token.outputs.skip != 'true'
         shell: bash
         env:
           VERSION: ${{ steps.tag.outputs.version }}
         run: node npm/scripts/stage.mjs "$VERSION" dist staged
 
       - name: Publish platform packages then main package
-        if: steps.token.outputs.skip != 'true'
         shell: bash
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           VERSION: ${{ steps.tag.outputs.version }}
         run: |
           set -euo pipefail
+          # Token mode only: export NODE_AUTH_TOKEN inside this shell. When the
+          # secret is empty the variable stays unset so the npm CLI falls back
+          # to Trusted Publishing (OIDC) instead of skipping it.
+          if [ -n "${NPM_TOKEN//[[:space:]]/}" ]; then
+            export NODE_AUTH_TOKEN="$NPM_TOKEN"
+          fi
           # Platform packages first so the main package's optionalDependencies
           # resolve, main package last. Already-published versions are skipped.
           for key in win32-x64 linux-x64 darwin-x64 darwin-arm64 cli; do
