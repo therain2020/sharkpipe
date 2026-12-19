@@ -204,5 +204,8 @@ jobs:
             echo "Publishing ${name}@${VERSION} from $dir"
             # The ./ prefix matters: a bare "staged/win32-x64" is parsed by npm
             # as a GitHub shorthand spec (github:staged/win32-x64).
-            npm publish "./$dir" --access public
+            # --provenance is what makes the npm CLI take the OIDC path in
+            # Trusted Publishing mode (without it npm falls back to classic
+            # auth and fails with ENEEDAUTH).
+            npm publish "./$dir" --access public --provenance
           done
