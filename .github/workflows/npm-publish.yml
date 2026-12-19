@@ -183,11 +183,14 @@ jobs:
           VERSION: ${{ steps.tag.outputs.version }}
         run: |
           set -euo pipefail
-          # Token mode only: export NODE_AUTH_TOKEN inside this shell. When the
-          # secret is empty the variable stays unset so the npm CLI falls back
-          # to Trusted Publishing (OIDC) instead of skipping it.
+          # Token mode only: export NODE_AUTH_TOKEN inside this shell and point
+          # npm's registry auth at it via .npmrc (only the ${NODE_AUTH_TOKEN}
+          # placeholder is written, never the token itself). When the secret is
+          # empty nothing is exported and npm falls back to Trusted Publishing
+          # (OIDC) instead of skipping it.
           if [ -n "${NPM_TOKEN//[[:space:]]/}" ]; then
             export NODE_AUTH_TOKEN="$NPM_TOKEN"
+            printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' >> "$HOME/.npmrc"
           fi
           # Platform packages first so the main package's optionalDependencies
           # resolve, main package last. Already-published versions are skipped.
