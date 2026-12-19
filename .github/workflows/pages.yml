@@ -20,7 +20,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # GitHub Pages must be enabled once (Settings -> Pages -> Source: GitHub
+  # Actions; see docs/PUBLISHING.md). Until then this preflight skips the
+  # build/deploy jobs so pushes to main stay green.
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.pages_check.outputs.enabled }}
+    steps:
+      - name: Check whether GitHub Pages is enabled
+        id: pages_check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          code=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/pages")
+          echo "Pages API status: $code"
+          if [ "$code" = "200" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::GitHub Pages is not enabled for this repository (see docs/PUBLISHING.md) - skipping deploy."
+          fi
+
   build:
+    needs: preflight
+    if: needs.preflight.outputs.enabled == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

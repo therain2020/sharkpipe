@@ -5,6 +5,79 @@ All notable changes to sharkpipe are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-19
+
+### Added
+- Browser playground at <https://therain2020.github.io/sharkpipe/> (`site/`): single
+  page, drag & drop any pcap/pcapng, built-in `demo.pcapng`, runs entirely in-browser
+  via WebAssembly, nothing uploaded; `pages.yml` builds the wasm (opt-level `z`),
+  asserts < 1.5 MiB and no external resource references, and deploys `site/`.
+- `sharkpipe-wasm` crate: bare C ABI (`sharkpipe_alloc`, `sharkpipe_free`,
+  `sharkpipe_eval`, `sharkpipe_version`) returning a `{ok, text, data, error}` JSON
+  envelope, plus ES-module glue `crates/sharkpipe-wasm/js/sharkpipe.mjs`
+  (`loadSharkpipe(...)`) for browsers and Node 18+; Node smoke test `js/smoke.mjs`.
+  Module is ~1.33 MiB with `opt-level = "z"` (~1.45 MiB at the default release
+  opt-level). On wasm there is no filesystem/socket: captures are passed as bytes,
+  path-based `open`/options are rejected, `resolve=true` errors.
+- npm distribution `@sharkpipe/cli` with platform packages
+  `@sharkpipe/{win32-x64,linux-x64,darwin-x64,darwin-arm64}` as `optionalDependencies`
+  (esbuild-style); JS bin shims `sharkpipe` and `sharkpipe-mcp` plus a `cli` alias bin
+  (so `npx @sharkpipe/cli ...` resolves); `mcpName` field for MCP registry ownership;
+  staging tool `npm/scripts/stage.mjs`; local end-to-end smoke `npm/scripts/smoke.mjs`;
+  `npm-publish.yml` (release published / `v*` tag poll / `workflow_dispatch`; skips
+  without `NPM_TOKEN`; idempotent per version).
+- Cross-platform release matrix in `release.yml`: windows-latest x86_64 (zip, nested
+  top-level folder), ubuntu-latest x86_64 glibc, ubuntu-latest x86_64 musl
+  (EXPERIMENTAL, `continue-on-error`), macos-15-intel x86_64, macos-15 arm64;
+  assets `sharkpipe-v<TAG>-{windows-x86_64.zip,linux-x86_64.tar.gz,
+  linux-x86_64-musl.tar.gz,macos-x86_64.tar.gz,macos-arm64.tar.gz}` and an
+  aggregated `SHA256SUMS.txt`.
+- CI: `cargo test --workspace` + release build on `windows-latest`, `ubuntu-latest`,
+  `macos-latest`; best-effort Linux loopback live-capture smoke (prints `SKIP` and
+  passes when the environment can't capture); wasm job (build, Node smoke test,
+  < 1.5 MiB assert).
+- CI gate: `sharkpipe summary FILE [--format text|json|sarif]
+  [--fail-on-severity info|low|medium|high] [--fail-on <cat[,cat]>]` with exit codes
+  `0` no match, `2` finding matched, `1` config/usage error; SARIF 2.1.0 output
+  (16 rules, level map high→error / medium→warning / low,info→note, `properties`
+  `{severity, frames}`); repo-root composite GitHub Action `action.yml` (inputs
+  `path`, `fail-on-severity`, `fail-on`, `sarif-file`, `version`; downloads and
+  checksum-verifies the linux-x86_64 release tarball); `docs/ci.md`.
+- Token budget: global `--max-tokens N` on CLI text output (`summary`, `list`,
+  `eval`, `inspect`); DSL `budget(n)` / `budget()` (session-level, works over MCP
+  without schema change); heuristic `ceil(chars / 4)`; deterministic truncation
+  appends `\n[truncated: X of Y chars; raise --max-tokens or narrow with filter/select]`;
+  budget too small for the marker is an error (CLI exits 1); structured data
+  (`--json`, `data`) is never truncated and gains `"truncated": true` when a JSON
+  object's text was cut; documented in the `inspect limits` topic.
+- Protocol depth: zero-dependency DEFLATE/zlib/gzip inflate
+  (`crates/sharkpipe-core/src/inflate.rs`, 16 MiB output cap) enabling gRPC
+  gzip-compressed message bodies (gunzip → protobuf decode; new field
+  `grpc.encoding`); QUIC 0-RTT decryption from the keylog
+  `CLIENT_EARLY_TRAFFIC_SECRET` and RFC 9001 §6 key updates (Key Phase bit,
+  next-generation secrets via `quic ku`; new field `quic.key_phase`).
+- Packaging: Scoop / winget / Homebrew manifest templates in `packaging/`, generator
+  `tools/gen-packaging.mjs`, validator `tools/check-packaging.mjs`; MCP registry
+  `server.json` (`io.github.therain2020/sharkpipe`, npm `@sharkpipe/cli`, stdio,
+  `npx @sharkpipe/cli mcp`); publishing checklist `docs/PUBLISHING.md` and
+  `docs/npm.md`.
+
+### Changed
+- MCP `eval` text follows the session budget set by DSL `budget(n)`; when truncated,
+  `structuredContent.data` gains `"truncated": true` (the data itself is intact).
+  The 4-tool MCP schema is unchanged (≤ 2800 chars).
+- QUIC short-header header-protection mask corrected to the RFC-correct `0x1f`.
+- Release workflow rewritten as a matrix with explicit runner labels
+  (`macos-15-intel` for x86_64, `macos-15` for arm64); `SHA256SUMS.txt` is
+  aggregated in the publish job.
+- wasm builds in CI and Pages use `profile.release.opt-level = "z"`.
+- README and SKILL.md rewritten for v0.6.0 (playground, npx install, CI gate,
+  token budget, comparison with wrapper-style Wireshark MCP servers); version
+  bumped to 0.6.0.
+
+### Fixed
+- Test temp-file name collision that made parallel test runs flaky.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added
@@ -94,6 +167,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Flow table, display-filter engine, Pipe DSL + `Session` + `tx`, dissection
   invariants gate, deterministic findings, summary and export.
 
+[0.6.0]: https://github.com/therain2020/sharkpipe/releases/tag/v0.6.0
 [0.5.0]: https://github.com/therain2020/sharkpipe/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/therain2020/sharkpipe/releases/tag/v0.4.0
 [0.3.0]: https://github.com/therain2020/sharkpipe/releases/tag/v0.3.0
