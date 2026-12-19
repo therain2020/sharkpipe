@@ -172,5 +172,7 @@ jobs:
               continue
             fi
             echo "Publishing ${name}@${VERSION} from $dir"
-            npm publish "$dir" --access public
+            # The ./ prefix matters: a bare "staged/win32-x64" is parsed by npm
+            # as a GitHub shorthand spec (github:staged/win32-x64).
+            npm publish "./$dir" --access public
           done
