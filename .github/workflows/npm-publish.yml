@@ -194,6 +194,10 @@ jobs:
           fi
           # Platform packages first so the main package's optionalDependencies
           # resolve, main package last. Already-published versions are skipped.
+          # Each package is attempted independently so one failure still tests
+          # the remaining packages (e.g. a per-package trusted-publisher
+          # mismatch); the job fails at the end if anything failed.
+          failed=()
           for key in win32-x64 linux-x64 darwin-x64 darwin-arm64 cli; do
             dir="staged/$key"
             name="$(node -p "require('./$dir/package.json').name")"
@@ -208,5 +212,14 @@ jobs:
             # Trusted Publishing mode (without it npm falls back to classic
             # auth and fails with ENEEDAUTH). Verbose logging surfaces the
             # OIDC token-exchange failure reason (npm otherwise swallows it).
-            npm publish "./$dir" --access public --provenance --loglevel verbose
+            if npm publish "./$dir" --access public --provenance --loglevel verbose; then
+              echo "PUBLISHED ${name}@${VERSION}"
+            else
+              echo "::error::failed to publish ${name}@${VERSION}"
+              failed+=("$name")
+            fi
           done
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "::error::publish failed for: ${failed[*]}"
+            exit 1
+          fi
