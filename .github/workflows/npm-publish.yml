@@ -1,0 +1,176 @@
+name: Publish npm
+
+# Publishes @sharkpipe/cli and its platform packages to the public npm
+# registry from the GitHub Release archives produced by release.yml.
+#
+# Triggers:
+#   - release: published  — manual publish of a release. Note that a release
+#     created by the Release workflow with the default GITHUB_TOKEN does NOT
+#     emit events to other workflows, which is why tag pushes are handled
+#     here as well.
+#   - push: tags v*       — waits (up to 60 min) for the Release workflow's
+#     assets to appear, then stages and publishes.
+#   - workflow_dispatch    — manual retry for a specific tag.
+#
+# Requires the repository secret NPM_TOKEN (npm token with publish access to
+# the @sharkpipe scope; see docs/npm.md). When the secret is missing the job
+# prints a notice and exits 0, so forks/tags without the secret do not fail.
+#
+# Idempotent: each package is skipped when <name>@<version> already exists.
+
+on:
+  release:
+    types: [published]
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish to npm (e.g. v0.6.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-publish-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Stage and publish npm packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            release) tag="$RELEASE_TAG" ;;
+            workflow_dispatch) tag="$INPUT_TAG" ;;
+            *) tag="$REF_NAME" ;;
+          esac
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::invalid release tag '$tag' (expected vMAJOR.MINOR.PATCH)"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: $tag (npm version ${tag#v})"
+
+      - name: Check NPM_TOKEN secret
+        id: token
+        shell: bash
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NPM_TOKEN//[[:space:]]/}" ]; then
+            echo "::notice::NPM_TOKEN secret not configured — skipping npm publish (see docs/npm.md)"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        if: steps.token.outputs.skip != 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        if: steps.token.outputs.skip != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Ensure zip extractor (unzip)
+        if: steps.token.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # GNU tar cannot read the Windows .zip asset; stage.mjs uses unzip on
+          # non-Windows hosts.
+          if ! command -v unzip >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y unzip
+          fi
+
+      - name: Download release assets
+        if: steps.token.outputs.skip != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # On tag pushes the Release workflow runs in parallel: poll until the
+          # release exists with the required assets (up to 60 min).
+          if [ "$EVENT_NAME" = "push" ]; then
+            max_attempts=120
+          else
+            max_attempts=20
+          fi
+          assets_ready() {
+            gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' \
+              > /tmp/release-assets.txt 2>/dev/null || return 1
+            for needle in \
+              SHA256SUMS.txt \
+              "sharkpipe-$TAG-windows-x86_64.zip" \
+              "sharkpipe-$TAG-linux-x86_64.tar.gz" \
+              "sharkpipe-$TAG-macos-x86_64.tar.gz" \
+              "sharkpipe-$TAG-macos-arm64.tar.gz"; do
+              grep -qx "$needle" /tmp/release-assets.txt || return 1
+            done
+            return 0
+          }
+          attempt=0
+          until assets_ready; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error::release assets for $TAG not available after $attempt attempt(s)"
+              exit 1
+            fi
+            echo "Waiting for release assets for $TAG ($attempt/$max_attempts)..."
+            sleep 30
+          done
+          gh release download "$TAG" --repo "$REPO" -D dist --clobber
+          ls -l dist
+
+      - name: Stage npm packages
+        if: steps.token.outputs.skip != 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: node npm/scripts/stage.mjs "$VERSION" dist staged
+
+      - name: Publish platform packages then main package
+        if: steps.token.outputs.skip != 'true'
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Platform packages first so the main package's optionalDependencies
+          # resolve, main package last. Already-published versions are skipped.
+          for key in win32-x64 linux-x64 darwin-x64 darwin-arm64 cli; do
+            dir="staged/$key"
+            name="$(node -p "require('./$dir/package.json').name")"
+            if npm view "${name}@${VERSION}" version >/dev/null 2>&1; then
+              echo "::notice::${name}@${VERSION} is already published — skipping"
+              continue
+            fi
+            echo "Publishing ${name}@${VERSION} from $dir"
+            npm publish "$dir" --access public
+          done

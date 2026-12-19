@@ -1,0 +1,46 @@
+{
+  "name": "@sharkpipe/cli",
+  "version": "0.0.0",
+  "description": "AI-native headless packet analyzer (sharkpipe CLI + MCP server). Installs a platform-specific prebuilt binary via optionalDependencies.",
+  "license": "MIT",
+  "mcpName": "io.github.therain2020/sharkpipe",
+  "bin": {
+    "sharkpipe": "bin/sharkpipe.js",
+    "sharkpipe-mcp": "bin/sharkpipe-mcp.js",
+    "cli": "bin/sharkpipe.js"
+  },
+  "files": [
+    "bin/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "@sharkpipe/win32-x64": "0.0.0",
+    "@sharkpipe/linux-x64": "0.0.0",
+    "@sharkpipe/darwin-x64": "0.0.0",
+    "@sharkpipe/darwin-arm64": "0.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/therain2020/sharkpipe.git"
+  },
+  "homepage": "https://github.com/therain2020/sharkpipe#readme",
+  "bugs": {
+    "url": "https://github.com/therain2020/sharkpipe/issues"
+  },
+  "keywords": [
+    "sharkpipe",
+    "pcap",
+    "pcapng",
+    "wireshark",
+    "tshark",
+    "mcp",
+    "model-context-protocol",
+    "packet-capture",
+    "network-analysis"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

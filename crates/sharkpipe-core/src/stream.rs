@@ -235,8 +235,10 @@ fn looks_like_smtp(p: &[u8]) -> bool {
 
 /// Minimum number of streamable TCP flows before the stream post-pass is
 /// parallelized (small captures stay sequential to avoid thread overhead).
+#[cfg(not(target_arch = "wasm32"))]
 const PARALLEL_MIN_FLOWS: usize = 8;
 /// Minimum total flow byte count before the stream post-pass is parallelized.
+#[cfg(not(target_arch = "wasm32"))]
 const PARALLEL_MIN_BYTES: u64 = 64 * 1024;
 
 // Compile-time check: `KeyLog` is shared read-only across stream workers.
@@ -254,6 +256,11 @@ const _: fn() = || {
 /// the event sequence — and therefore the output — is identical to the
 /// sequential implementation ([`dissect_streams_sequential`]).
 pub fn dissect_streams(frames: &mut [Packet], flows: &FlowTable, keylog: Option<&KeyLog>) {
+    // wasm32-unknown-unknown has no threads: always use the sequential path
+    // (identical output by construction).
+    #[cfg(target_arch = "wasm32")]
+    let events = collect_events_sequential(flows, keylog);
+    #[cfg(not(target_arch = "wasm32"))]
     let events = collect_events_parallel(flows, keylog);
     apply_events(frames, events);
 }
@@ -288,6 +295,7 @@ fn collect_events_sequential(flows: &FlowTable, keylog: Option<&KeyLog>) -> Vec<
 }
 
 /// Dissect one flow into `out` (worker body shared by both paths).
+#[cfg(not(target_arch = "wasm32"))]
 fn collect_flow_events(flow: &Flow, keylog: Option<&KeyLog>, out: &mut Vec<StreamEvent>) {
     let Some((c2s_buf, s2c_buf)) = flow.ordered_tcp_buffers() else {
         return;
@@ -300,6 +308,7 @@ fn collect_flow_events(flow: &Flow, keylog: Option<&KeyLog>, out: &mut Vec<Strea
     process_flow(flow, &c2s, &s2c, keylog, out);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn collect_events_parallel(flows: &FlowTable, keylog: Option<&KeyLog>) -> Vec<StreamEvent> {
     let all = flows.flows();
     let mut eligible: Vec<usize> = Vec::new();

@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.12.0.schema.json
+# Rendered by tools/gen-packaging.mjs. Submit to microsoft/winget-pkgs under
+# manifests/t/therain2020/Sharkpipe/<version>/
+PackageIdentifier: therain2020.Sharkpipe
+PackageVersion: "{{VERSION}}"
+PackageLocale: en-US
+Publisher: therain2020
+PublisherUrl: https://github.com/therain2020/sharkpipe
+PublisherSupportUrl: https://github.com/therain2020/sharkpipe/issues
+Author: therain2020
+PackageName: sharkpipe
+PackageUrl: https://github.com/therain2020/sharkpipe
+License: MIT
+LicenseUrl: https://github.com/therain2020/sharkpipe/blob/main/LICENSE
+ShortDescription: AI-native, headless packet analyzer for agents.
+Description: Pure-Rust subset rewrite of Wireshark built for agents. One binary that summarizes captures, runs Wireshark-compatible display filters and field projection, and exposes 4 MCP tools with deterministic findings and byte-level evidence.
+Moniker: sharkpipe
+Tags:
+  - pcap
+  - pcapng
+  - packet-analyzer
+  - wireshark
+  - mcp
+  - cli
+ManifestType: defaultLocale
+ManifestVersion: 1.12.0

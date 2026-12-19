@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.12.0.schema.json
+# Rendered by tools/gen-packaging.mjs. Submit to microsoft/winget-pkgs under
+# manifests/t/therain2020/Sharkpipe/<version>/
+PackageIdentifier: therain2020.Sharkpipe
+PackageVersion: "{{VERSION}}"
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: sharkpipe-v{{VERSION}}-windows-x86_64/sharkpipe.exe
+    PortableCommandAlias: sharkpipe
+Installers:
+  - Architecture: x64
+    Scope: user
+    InstallerUrl: https://github.com/therain2020/sharkpipe/releases/download/v{{VERSION}}/sharkpipe-v{{VERSION}}-windows-x86_64.zip
+    InstallerSha256: {{SHA256_WIN64}}
+ManifestType: installer
+ManifestVersion: 1.12.0

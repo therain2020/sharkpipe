@@ -1,0 +1,116 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - 'crates/sharkpipe-wasm/**'
+      - 'demo.pcapng'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust (wasm32 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      # opt-level = "z" for the wasm build only (same as ci.yml): keeps the
+      # module under the 1.5 MiB budget (~1.33 MiB).
+      - name: Build sharkpipe-wasm
+        run: cargo build --release -p sharkpipe-wasm --target wasm32-unknown-unknown --config "profile.release.opt-level='z'"
+
+      - name: Assert wasm size < 1.5 MiB
+        run: |
+          set -euo pipefail
+          wasm=target/wasm32-unknown-unknown/release/sharkpipe_wasm.wasm
+          size=$(stat -c%s "$wasm")
+          limit=$((3 * 512 * 1024))
+          echo "wasm size: $size bytes (limit $limit bytes = 1.5 MiB)"
+          if [ "$size" -ge "$limit" ]; then
+            echo "FAIL: $wasm is $size bytes, over the 1.5 MiB budget"
+            exit 1
+          fi
+
+      - name: Assemble site
+        run: |
+          set -euo pipefail
+          mkdir -p _site
+          cp target/wasm32-unknown-unknown/release/sharkpipe_wasm.wasm _site/sharkpipe_wasm.wasm
+          cp crates/sharkpipe-wasm/js/sharkpipe.mjs _site/sharkpipe.mjs
+          cp -r site/. _site/
+          cp demo.pcapng _site/demo.pcapng
+          test -s _site/sharkpipe_wasm.wasm
+          test -s _site/sharkpipe.mjs
+          test -s _site/index.html
+          test -s _site/playground.js
+          test -s _site/demo.pcapng
+          ls -l _site
+
+      - name: Assert no external resource references
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          # Resource-loading patterns only (plain text/meta URLs are allowed).
+          patterns = [
+              r'''(?:src|href|action|poster)\s*=\s*["']https?://''',
+              r'''@import\s+(?:url\()?\s*["']?https?://''',
+              r'''url\(\s*["']?https?://''',
+              r'''(?:fetch|importScripts|EventSource|WebSocket)\s*\(\s*["'`]https?://''',
+              r'''\bimport\b[^;\n]*\bfrom\s*["']https?://''',
+              r'''\bimport\s*\(\s*["'`]https?://''',
+              r'''new\s+(?:Worker|SharedWorker)\s*\(\s*["'`]https?://''',
+              r'''<link\b[^>]*\bhref\s*=\s*["']//''',
+              r'''(?:https?:)?//[^\s"'<>)]+\.(?:js|mjs|css|woff2?|ttf|png|jpe?g|gif|svg|wasm)\b''',
+          ]
+          bad = []
+          for name in ["_site/index.html", "_site/playground.js"]:
+              text = pathlib.Path(name).read_text(encoding="utf-8")
+              for pat in patterns:
+                  for m in re.finditer(pat, text, re.I):
+                      line = text.count("\n", 0, m.start()) + 1
+                      bad.append(f"{name}:{line}: {m.group(0)!r}")
+          if bad:
+              print("\n".join(bad))
+              print("external resource reference found in shipped site files", file=sys.stderr)
+              sys.exit(1)
+          print("OK: no external resource references in _site/index.html or _site/playground.js")
+          PY
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

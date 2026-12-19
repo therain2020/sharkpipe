@@ -1,0 +1,31 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.therain2020/sharkpipe",
+  "title": "sharkpipe",
+  "description": "AI-native, headless packet analyzer for agents: 4 MCP tools over pcap captures",
+  "version": "0.6.0",
+  "websiteUrl": "https://therain2020.github.io/sharkpipe/",
+  "repository": {
+    "url": "https://github.com/therain2020/sharkpipe",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@sharkpipe/cli",
+      "version": "0.6.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "runtimeHint": "npx",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "description": "Run sharkpipe as an MCP stdio server"
+        }
+      ]
+    }
+  ]
+}

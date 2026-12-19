@@ -1,0 +1,29 @@
+{
+    "version": "{{VERSION}}",
+    "description": "AI-native, headless packet analyzer for agents",
+    "homepage": "https://github.com/therain2020/sharkpipe",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/therain2020/sharkpipe/releases/download/v{{VERSION}}/sharkpipe-v{{VERSION}}-windows-x86_64.zip",
+            "hash": "{{SHA256_WIN64}}",
+            "extract_dir": "sharkpipe-v{{VERSION}}-windows-x86_64"
+        }
+    },
+    "bin": "sharkpipe.exe",
+    "checkver": {
+        "github": "https://github.com/therain2020/sharkpipe"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/therain2020/sharkpipe/releases/download/v$version/sharkpipe-v$version-windows-x86_64.zip",
+                "extract_dir": "sharkpipe-v$version-windows-x86_64",
+                "hash": {
+                    "url": "$baseurl/SHA256SUMS.txt",
+                    "regex": "$sha256\\s+$basename"
+                }
+            }
+        }
+    }
+}

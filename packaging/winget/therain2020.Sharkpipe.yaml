@@ -1,0 +1,8 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.12.0.schema.json
+# Rendered by tools/gen-packaging.mjs. Submit to microsoft/winget-pkgs under
+# manifests/t/therain2020/Sharkpipe/<version>/
+PackageIdentifier: therain2020.Sharkpipe
+PackageVersion: "{{VERSION}}"
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.12.0

@@ -323,28 +323,82 @@ fn fmt_rtt_ms(v: Option<f64>) -> String {
 }
 
 /// Interpret a `schema` argument: inline JSON when it starts with `{`, else a
-/// path to a JSON file.
+/// path to a JSON file. File paths are unavailable on wasm32 (no filesystem);
+/// inline JSON keeps working there.
 fn read_json_spec(spec: &str, what: &str) -> Result<String, String> {
     if spec.trim_start().starts_with('{') {
         Ok(spec.to_string())
     } else {
-        std::fs::read_to_string(spec).map_err(|e| format!("{} '{}': {}", what, spec, e))
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = what;
+            Err(format!(
+                "schema '{}': schema file paths are not available on wasm; pass inline JSON starting with '{{'",
+                spec
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::fs::read_to_string(spec).map_err(|e| format!("{} '{}': {}", what, spec, e))
+        }
     }
 }
 
 /// Interpret an RSA `key` argument (or session default): inline PEM when it
 /// contains `-----BEGIN`, an empty string means no key, otherwise a path to
-/// a PEM file.
+/// a PEM file. File paths are unavailable on wasm32 (no filesystem); inline
+/// PEM keeps working there.
 fn load_key_spec(spec: &str) -> Result<Option<String>, String> {
     if spec.contains("-----BEGIN") {
         Ok(Some(spec.to_string()))
     } else if spec.trim().is_empty() {
         Ok(None)
     } else {
-        Ok(Some(
-            std::fs::read_to_string(spec).map_err(|e| format!("key '{}': {}", spec, e))?,
-        ))
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err(format!(
+                "key '{}': key file paths are not available on wasm; pass the PEM contents inline (-----BEGIN ...)",
+                spec
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(Some(
+                std::fs::read_to_string(spec).map_err(|e| format!("key '{}': {}", spec, e))?,
+            ))
+        }
     }
+}
+
+/// wasm32-unknown-unknown has no filesystem and no sockets: the DSL `open(path)`
+/// command is rejected there, and `resolve=true` (online reverse DNS) reports a
+/// dedicated error. No-op on native targets.
+#[cfg(target_arch = "wasm32")]
+fn check_open_supported(resolve: bool) -> Result<(), String> {
+    if resolve {
+        return Err("online reverse DNS (resolve=true) is not available on wasm".to_string());
+    }
+    Err(
+        "open(path) is not available on wasm (no filesystem); the capture is supplied as sharkpipe_eval input bytes"
+            .to_string(),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_open_supported(_resolve: bool) -> Result<(), String> {
+    Ok(())
+}
+
+/// Reject DSL commands that read/write filesystem paths on wasm32 with a clear
+/// message; no-op on native targets.
+#[cfg(target_arch = "wasm32")]
+fn check_path_supported(what: &str) -> Result<(), String> {
+    Err(format!("{} is not available on wasm (no filesystem)", what))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_path_supported(_what: &str) -> Result<(), String> {
+    Ok(())
 }
 
 /// Collect the byte range + hex snippet for a finding's first referenced frame.
@@ -643,6 +697,45 @@ impl Session {
         Ok(outputs.pop().expect("at least one statement"))
     }
 
+    /// Open an in-memory capture (used by the wasm binding, which has no
+    /// filesystem). Mirrors the state a successful DSL `open(path)` leaves
+    /// behind: the capture becomes current and selection, annotations and the
+    /// last filter expression are reset. Applies the session's default key
+    /// (inline PEM — paths fail on wasm with a clear error) and the session's
+    /// registered schemas; never uses a prefilter, never prompts for tshark and
+    /// never resolves hostnames online.
+    pub fn open_bytes(&mut self, source: &str, bytes: &[u8]) -> Result<(), LangError> {
+        let key = match &self.default_key {
+            Some(spec) => load_key_spec(spec).map_err(LangError::Argument)?,
+            None => None,
+        };
+        let options = CaptureOptions {
+            keylog: None,
+            key: key.clone(),
+            resolve: false,
+            schemas: self.schemas.clone(),
+            prefilter: None,
+        };
+        let cap = Capture::from_bytes_with_options(source, bytes, &options)
+            .map_err(|e| LangError::Argument(format!("open failed: {}", e)))?;
+        self.push_undo();
+        self.selection = None;
+        self.annotations.clear();
+        self.last_filter_expr = None;
+        self.partial_capture = false;
+        self.pending_prefilter = None;
+        self.open_ctx = Some(OpenCtx {
+            source: source.to_string(),
+            keylog: None,
+            key,
+            resolve: false,
+            tshark: false,
+            schemas: Vec::new(),
+        });
+        self.capture = Some(Arc::new(cap));
+        Ok(())
+    }
+
     pub fn inspect(&self, topic: Option<&str>) -> Result<String, LangError> {
         inspect::inspect(topic)
     }
@@ -858,6 +951,13 @@ impl Session {
             .get("path", 0)
             .ok_or_else(|| "open requires a path, e.g. open(\"capture.pcapng\")".to_string())?;
         let path = value_to_string(path_v)?;
+        let resolve = match args.named.get("resolve") {
+            Some(v) => value_to_bool(v)?,
+            None => false,
+        };
+        // wasm32: `open(path)` is rejected, and `resolve=true` reports a
+        // dedicated "not available on wasm" error.
+        check_open_supported(resolve)?;
         let max_frames = match args.get("max_frames", 1) {
             Some(v) => {
                 let n = value_to_i64(v)?;
@@ -898,10 +998,6 @@ impl Session {
                 Some(spec) => load_key_spec(spec)?,
                 None => None,
             },
-        };
-        let resolve = match args.named.get("resolve") {
-            Some(v) => value_to_bool(v)?,
-            None => false,
         };
         // schema: path to a schema JSON (or inline JSON), applied for this capture.
         let mut open_schemas: Vec<ProtoSchema> = Vec::new();
@@ -1828,6 +1924,7 @@ impl Session {
             mode,
             limit,
         };
+        check_path_supported("export(path)")?;
         let result = export(cap, &req).map_err(|e| format!("export failed: {}", e))?;
         let data = serde_json::to_value(&result).unwrap_or(JsonValue::Null);
         let text = format!("wrote {} bytes to {}", result.bytes_written, result.path);
@@ -1844,6 +1941,7 @@ impl Session {
             .get("path", 0)
             .ok_or_else(|| "diff requires a path to another capture".to_string())?;
         let path = value_to_string(path_v)?;
+        check_path_supported("diff(path)")?;
         let other = Capture::from_file(&path).map_err(|e| format!("diff open failed: {}", e))?;
         let frames_delta = other.frames.len() as i64 - cap.frames.len() as i64;
         let cur_protos: BTreeSet<String> = cap

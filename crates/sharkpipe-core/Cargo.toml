@@ -12,7 +12,15 @@ description.workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-regex = { workspace = true }
 thiserror = { workspace = true }
 md-5 = { workspace = true }
 sharkpipe-tlsdecrypt = { path = "../sharkpipe-tlsdecrypt" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+regex = { workspace = true }
+
+# wasm32: keep `matches`/`~` regex filters working but drop the heavy perf/DFA
+# and Unicode tables so the browser wasm build stays within its size budget
+# (native targets keep the workspace default features).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+regex = { version = "1", default-features = false, features = ["std", "unicode-case"] }

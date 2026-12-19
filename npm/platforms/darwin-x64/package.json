@@ -1,0 +1,23 @@
+{
+  "name": "@sharkpipe/darwin-x64",
+  "version": "0.0.0",
+  "description": "macOS x64 prebuilt sharkpipe binary for @sharkpipe/cli",
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "binary/"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/therain2020/sharkpipe.git"
+  },
+  "homepage": "https://github.com/therain2020/sharkpipe",
+  "publishConfig": {
+    "access": "public"
+  }
+}

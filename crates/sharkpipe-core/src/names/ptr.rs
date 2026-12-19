@@ -9,10 +9,15 @@
 //! with `resolve == true` in the test-suite to keep tests deterministic and offline.
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::Ipv4Addr;
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::{SocketAddr, UdpSocket};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 const DNS_PORT: u16 = 53;
+#[cfg(not(target_arch = "wasm32"))]
 const TIMEOUT: Duration = Duration::from_millis(400);
 const MAX_SERVERS: usize = 2;
 const QUERY_ID: u16 = 0x5348;
@@ -62,6 +67,7 @@ impl Default for PtrResolver {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn exchange(server: Ipv4Addr, query: &[u8]) -> Option<Vec<u8>> {
     let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     sock.set_read_timeout(Some(TIMEOUT)).ok()?;
@@ -72,6 +78,14 @@ fn exchange(server: Ipv4Addr, query: &[u8]) -> Option<Vec<u8>> {
     let mut buf = [0u8; 512];
     let n = sock.recv(&mut buf).ok()?;
     Some(buf[..n].to_vec())
+}
+
+/// wasm32-unknown-unknown has no raw UDP sockets: online reverse DNS is
+/// unavailable and every lookup misses (the session layer rejects
+/// `resolve=true` on wasm before ever reaching this point).
+#[cfg(target_arch = "wasm32")]
+fn exchange(_server: Ipv4Addr, _query: &[u8]) -> Option<Vec<u8>> {
+    None
 }
 
 fn encode_name(labels: &[&str]) -> Vec<u8> {
@@ -205,6 +219,7 @@ pub(crate) fn parse_ptr_response(msg: &[u8]) -> Option<String> {
 }
 
 /// Extract dotted-quad IPv4 tokens from a chunk of text.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn extract_ipv4s(text: &str) -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
     for token in text.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
@@ -277,7 +292,13 @@ fn discover_platform_servers() -> Vec<Ipv4Addr> {
     servers
 }
 
-#[cfg(not(windows))]
+#[cfg(target_arch = "wasm32")]
+fn discover_platform_servers() -> Vec<Ipv4Addr> {
+    // No filesystem (/etc/resolv.conf) and no sockets on wasm.
+    Vec::new()
+}
+
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
 fn discover_platform_servers() -> Vec<Ipv4Addr> {
     let mut servers = Vec::new();
     if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {

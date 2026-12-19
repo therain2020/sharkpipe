@@ -71,3 +71,44 @@ jobs:
             exit 1
           fi
           echo "OK: live capture smoke wrote $(stat -c%s /tmp/live-smoke.pcapng) bytes"
+
+  wasm:
+    name: Build wasm32-unknown-unknown & smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable, wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # opt-level = "z" for the wasm build only: squeezes the module size for
+      # the browser (with the slim wasm regex features this lands ~1.33 MiB).
+      - name: Build sharkpipe-wasm (release)
+        run: cargo build --release -p sharkpipe-wasm --target wasm32-unknown-unknown --config "profile.release.opt-level='z'"
+
+      - name: Node smoke test
+        run: node crates/sharkpipe-wasm/js/smoke.mjs target/wasm32-unknown-unknown/release/sharkpipe_wasm.wasm demo.pcapng
+
+      - name: Assert wasm size < 1.5 MiB
+        shell: bash
+        run: |
+          wasm=target/wasm32-unknown-unknown/release/sharkpipe_wasm.wasm
+          size=$(stat -c%s "$wasm")
+          limit=$((1536 * 1024))
+          echo "wasm size: $size bytes (limit $limit bytes = 1.5 MiB)"
+          if [ "$size" -ge "$limit" ]; then
+            echo "FAIL: $wasm is $size bytes, over the 1.5 MiB budget"
+            exit 1
+          fi
+          echo "OK: $wasm is under the 1.5 MiB budget"
