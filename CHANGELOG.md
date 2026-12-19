@@ -5,6 +5,23 @@ All notable changes to sharkpipe are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-19
+
+### Fixed
+- `npm-publish.yml` publishes the staged packages via `./staged/<key>` (a bare
+  `staged/win32-x64` was parsed by npm as a GitHub shorthand spec) and restores
+  the `.npmrc` `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}` placeholder
+  for the legacy token path after dropping `setup-node`'s `registry-url`.
+- `sharkpipe-live` test `capture_requires_device` accepts `Permission` on
+  unprivileged macOS runners (BPF device open fails before device validation).
+
+### Changed
+- `npm-publish.yml` supports npm **Trusted Publishing (OIDC)**: the publish job
+  has `id-token: write`, uses Node 24 with npm CLI >= 11.5.1, and authenticates
+  via OIDC (with provenance) when no `NPM_TOKEN` secret is set; a legacy token
+  secret is still honored if present. `docs/npm.md` and `docs/PUBLISHING.md`
+  document the bootstrap + migration steps.
+
 ## [0.6.0] - 2026-12-19
 
 ### Added
@@ -167,6 +184,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Flow table, display-filter engine, Pipe DSL + `Session` + `tx`, dissection
   invariants gate, deterministic findings, summary and export.
 
+[0.6.1]: https://github.com/therain2020/sharkpipe/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/therain2020/sharkpipe/releases/tag/v0.6.0
 [0.5.0]: https://github.com/therain2020/sharkpipe/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/therain2020/sharkpipe/releases/tag/v0.4.0

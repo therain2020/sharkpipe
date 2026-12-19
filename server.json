@@ -3,7 +3,7 @@
   "name": "io.github.therain2020/sharkpipe",
   "title": "sharkpipe",
   "description": "AI-native, headless packet analyzer for agents: 4 MCP tools over pcap captures",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "websiteUrl": "https://therain2020.github.io/sharkpipe/",
   "repository": {
     "url": "https://github.com/therain2020/sharkpipe",
@@ -14,7 +14,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@sharkpipe/cli",
-      "version": "0.6.0",
+      "version": "0.6.1",
       "transport": {
         "type": "stdio"
       },
