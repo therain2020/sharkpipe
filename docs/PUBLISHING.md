@@ -8,7 +8,7 @@ can run in CI already does; items marked **[credentials]** need your accounts.
 | GitHub Release assets + `SHA256SUMS.txt` | `release.yml` on tag `v*` | none |
 | npm `@sharkpipe/cli` | `npm-publish.yml` on release published | **[credentials]** `NPM_TOKEN` secret + create `@sharkpipe` org |
 | GitHub Pages (playground) | pages workflow on main | **[credentials]** enable Pages once |
-| MCP registry (`server.json`) | none | **[credentials]** `mcp-publisher login github && mcp-publisher publish` |
+| MCP registry (`server.json`) | `mcp-registry-publish.yml` on tag `v*` (GitHub OIDC, no secrets) | none (manual fallback below) |
 | Scoop | none | **[credentials]** push bucket repo / PR |
 | winget | none | **[credentials]** PR to `microsoft/winget-pkgs` |
 | Homebrew tap | none | **[credentials]** push tap repo |
@@ -90,27 +90,27 @@ npx @sharkpipe/cli --version
   <https://therain2020.github.io/sharkpipe/> and confirm the playground loads
   and `server.json`'s `websiteUrl` resolves.
 
-## 4. MCP registry — `server.json` **[credentials]**
+## 4. MCP registry — `server.json` (automated)
 
-The official registry (preview) only hosts metadata; publish the npm package
-first, then:
+The official registry (preview) only hosts metadata. `mcp-registry-publish.yml`
+publishes `server.json` on every tag push and on `workflow_dispatch`, using
+GitHub Actions OIDC (`mcp-publisher login github-oidc`) — no secrets; the
+registry grants the `io.github.therain2020/*` namespace from the OIDC token.
+The workflow verifies `mcp-publisher` with cosign, waits for the npm version
+named in `server.json` to be public, then runs `validate` → `publish
+--skip-existing`.
 
-1. Bump `server.json`: `version` and `packages[0].version` to `0.6.0` (commit
-   and push to `main` so the manifest at HEAD matches the published package).
-2. Install the publisher CLI: `brew install mcp-publisher` (or download from
-   <https://github.com/modelcontextprotocol/registry/releases>).
-3. Authenticate (opens a GitHub device-code flow; grants the
-   `io.github.therain2020/*` namespace):
-   ```bash
-   mcp-publisher login github
-   ```
-4. Validate and publish from the repo root (reads `./server.json`):
-   ```bash
-   mcp-publisher validate
-   mcp-publisher publish
-   ```
-5. Verify:
+1. Bump `server.json`: `version` and `packages[0].version` to the release
+   version (commit and push to `main` so the manifest at HEAD matches the
+   published package).
+2. After the tag push (or manually via `gh workflow run mcp-registry-publish.yml`):
+   <https://github.com/therain2020/sharkpipe/actions/workflows/mcp-registry-publish.yml>
+3. Verify:
    <https://registry.modelcontextprotocol.io/v0/servers?search=io.github.therain2020%2Fsharkpipe>
+
+Manual fallback (device-code flow, needs a browser — tokens live ~5 minutes,
+publish immediately after login): `mcp-publisher login github && mcp-publisher
+validate && mcp-publisher publish --skip-existing` from the repo root.
 
 Schema pinned: `https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json`
 (latest published as of 2026-12-19). Package entry: `registryType: "npm"`,

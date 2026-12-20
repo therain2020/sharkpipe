@@ -1,8 +1,11 @@
-# sharkpipe
+# sharkpipe — AI-native headless packet analyzer for agents (pure-Rust Wireshark subset)
+
+**English** | [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/therain2020/sharkpipe/actions/workflows/ci.yml/badge.svg)](https://github.com/therain2020/sharkpipe/actions/workflows/ci.yml)
 [![Release](https://github.com/therain2020/sharkpipe/actions/workflows/release.yml/badge.svg)](https://github.com/therain2020/sharkpipe/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![npm](https://img.shields.io/npm/v/@sharkpipe/cli?logo=npm)](https://www.npmjs.com/package/@sharkpipe/cli)
 [![▶ Try it in your browser](https://img.shields.io/badge/%E2%96%B6%20Try%20it%20in%20your%20browser-playground-0969da)](https://therain2020.github.io/sharkpipe/)
 
 **AI-native, headless packet analyzer — a pure-Rust subset rewrite of Wireshark built for agents.** One self-contained binary, 4 MCP tools, Wireshark-compatible display filters and field names, deterministic findings with byte-level evidence, and a token budget you can actually enforce.
@@ -272,6 +275,8 @@ Several popular MCP servers wrap the Wireshark toolchain — e.g. [bx33661/Wires
 | Protocol breadth | ~40 layers, plus `open(tshark=true)` bridge | full Wireshark/tshark coverage | full Wireshark/tshark coverage |
 
 **Honest bottom line:** if you already run Wireshark and want its complete dissector set or its extra analysis tools behind MCP, a wrapper server is a reasonable choice. sharkpipe is for the cases those don't cover: a zero-install first look (browser), an agent that must stay inside a fixed token budget, deterministic output you can cite and diff, and a CI gate that fails a build with SARIF.
+
+**Other tools in this space** (checked 2026-12-20): [weirdmachine64/SharkMCP](https://github.com/weirdmachine64/SharkMCP) (Python, wraps `sharkd`), [inovacc/sharkline](https://github.com/inovacc/sharkline) (Go, wraps the Wireshark CLI tools), [aws-samples/sample-pcap-analyzer-mcp](https://github.com/aws-samples/sample-pcap-analyzer-mcp) (AWS sample, wraps `tshark`); non-MCP alternatives: `tshark` itself (`-V`, `-T fields`, `-z`), [termshark](https://github.com/gcla/termshark) and [Babyshark](https://github.com/vignesh07/babyshark) (terminal UIs for pcaps), Arkime, Zeek, Scapy, dpkt, gopacket. One caution with wrapper servers: they are only as safe as the tools they call — Wireshark-MCP ≤ 1.1.5 had CVE-2026-43901 / GHSA-3r68-x3xc-rxpg, where a crafted pcap could steer the agent into writing a file outside the capture directory when `WIRESHARK_MCP_ALLOWED_DIRS` was unset (fixed in 1.1.6; 3.0 fails closed) — if you run it, upgrade and set that variable.
 
 ## Capabilities (v0.6.0)
 

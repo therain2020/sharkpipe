@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "sharkpipe": {
+      "command": "npx",
+      "args": ["-y", "@sharkpipe/cli", "mcp"]
+    }
+  }
+}

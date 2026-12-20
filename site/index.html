@@ -12,6 +12,16 @@
 <meta property="og:title" content="sharkpipe — packet analysis for AI agents. Runs in your browser.">
 <meta property="og:description" content="Wireshark-compatible display filters, deterministic findings, token-budgeted output — a pure-Rust packet analyzer compiled to WebAssembly. Drop a .pcapng and get a summary in seconds; nothing is uploaded.">
 <meta property="og:url" content="https://therain2020.github.io/sharkpipe/">
+<meta property="og:image" content="https://therain2020.github.io/sharkpipe/og-card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="sharkpipe playground — drop a pcap, get a summary in your browser; nothing is uploaded">
+<meta property="og:locale" content="en_US">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="sharkpipe — packet analysis for AI agents. Runs in your browser.">
+<meta name="twitter:description" content="Wireshark-compatible display filters, deterministic findings, token-budgeted output — a pure-Rust packet analyzer compiled to WebAssembly. Drop a .pcapng; nothing is uploaded.">
+<meta name="twitter:image" content="https://therain2020.github.io/sharkpipe/og-card.png">
+<link rel="canonical" href="https://therain2020.github.io/sharkpipe/">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http%3A//www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b5cad'/%3E%3Cpath d='M8 22C11 19.5 15.5 14 19 6c1.5 5 3.5 10.5 6 16z' fill='%23fff'/%3E%3Cpath d='M6 26c1.7-1.2 3.3-1.2 5 0s3.3 1.2 5 0 3.3-1.2 5 0 3.3 1.2 5 0' fill='none' stroke='%23fff' stroke-width='1.8' stroke-linecap='round' opacity='.65'/%3E%3C/svg%3E">
 <style>
 *, *::before, *::after { box-sizing: border-box; }
@@ -218,6 +228,34 @@ kbd { font-family: var(--mono); font-size: .71rem; padding: 1px 5px; border-radi
   .run-progress::after { width: 100%; opacity: .5; }
 }
 </style>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "sharkpipe",
+  "description": "AI-native, headless packet analyzer: a pure-Rust subset rewrite of Wireshark for agents. Wireshark-compatible display filters and field names, deterministic findings with byte-level evidence, and token-budgeted output. Runs entirely in the browser via WebAssembly; nothing is uploaded.",
+  "url": "https://therain2020.github.io/sharkpipe/",
+  "applicationCategory": "DeveloperApplication",
+  "applicationSubCategory": "Network protocol analyzer",
+  "operatingSystem": "Browser (WebAssembly); Windows, Linux, macOS",
+  "browserRequirements": "Requires JavaScript and WebAssembly",
+  "softwareVersion": "0.6.1",
+  "license": "https://opensource.org/licenses/MIT",
+  "codeRepository": "https://github.com/therain2020/sharkpipe",
+  "programmingLanguage": "Rust",
+  "isAccessibleForFree": true,
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+  "featureList": [
+    "Wireshark-compatible display filters and field names",
+    "Pipe DSL for agent-friendly queries",
+    "MCP server with 4 tools over stdio",
+    "Deterministic findings with byte-level evidence",
+    "Token budget (--max-tokens / budget(n))",
+    "SARIF 2.1.0 output and CI gate",
+    "WebAssembly playground — captures never leave the browser"
+  ]
+}
+</script>
 </head>
 <body>
 

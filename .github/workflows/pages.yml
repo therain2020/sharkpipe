@@ -113,6 +113,13 @@ jobs:
           bad = []
           for name in ["_site/index.html", "_site/playground.js"]:
               text = pathlib.Path(name).read_text(encoding="utf-8")
+              if name.endswith("index.html"):
+                  # Metadata-only URLs (canonical/og/twitter/JSON-LD) are never
+                  # loaded by the page; strip them before scanning runtime refs.
+                  text = re.sub(r'<script type="application/ld\+json">.*?</script>', "", text, flags=re.S)
+                  text = re.sub(r'<link\b[^>]*\brel="canonical"[^>]*>', "", text)
+                  text = re.sub(r'<meta\b[^>]*\bproperty="og:image(?::[a-z]+)?"[^>]*>', "", text)
+                  text = re.sub(r'<meta\b[^>]*\bname="twitter:image"[^>]*>', "", text)
               for pat in patterns:
                   for m in re.finditer(pat, text, re.I):
                       line = text.count("\n", 0, m.start()) + 1
