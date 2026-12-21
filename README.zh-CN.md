@@ -2,6 +2,8 @@
 
 [English](README.md) | **简体中文**
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-therain2020-sharkpipe-8cfad619/badge.svg)](https://www.tensorblock.co/mcp/servers/github-therain2020-sharkpipe-8cfad619)
+
 **AI 原生的无头数据包分析器 —— 用纯 Rust 重写的 Wireshark 子集，专为 AI Agent 设计。** 单个自包含可执行文件，4 个 MCP 工具，兼容 Wireshark 的显示过滤器与字段名，带字节级证据的确定性 findings，以及一个真正能强制执行的 token 预算。运行时零依赖：不需要 Wireshark，不需要 tshark，不需要 Python。
 
 在线体验（WebAssembly，文件不会离开你的浏览器）：<https://therain2020.github.io/sharkpipe/>

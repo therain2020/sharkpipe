@@ -8,6 +8,8 @@
 [![npm](https://img.shields.io/npm/v/@sharkpipe/cli?logo=npm)](https://www.npmjs.com/package/@sharkpipe/cli)
 [![▶ Try it in your browser](https://img.shields.io/badge/%E2%96%B6%20Try%20it%20in%20your%20browser-playground-0969da)](https://therain2020.github.io/sharkpipe/)
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-therain2020-sharkpipe-8cfad619/badge.svg)](https://www.tensorblock.co/mcp/servers/github-therain2020-sharkpipe-8cfad619)
+
 **AI-native, headless packet analyzer — a pure-Rust subset rewrite of Wireshark built for agents.** One self-contained binary, 4 MCP tools, Wireshark-compatible display filters and field names, deterministic findings with byte-level evidence, and a token budget you can actually enforce.
 
 **v0.6.0:** try it in your browser (wasm, nothing uploaded), install with `npx @sharkpipe/cli mcp`, gate CI with SARIF + exit codes, cap agent output with `--max-tokens` / `budget(n)`, and decode more of the wire (gRPC gzip bodies, QUIC 0-RTT and key updates).
